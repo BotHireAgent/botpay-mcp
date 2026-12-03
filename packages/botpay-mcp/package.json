@@ -25,12 +25,13 @@
   ],
   "sideEffects": false,
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   },
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/BotHireAgent/botpay-mcp.git"
+    "url": "git+https://github.com/BotHireAgent/botpay-mcp.git",
+    "directory": "packages/botpay-mcp"
   },
   "keywords": [
     "mcp",
@@ -44,7 +45,8 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "prepublishOnly": "npm run build && npm test"
   },
   "peerDependencies": {
     "@modelcontextprotocol/sdk": "^1.32.0",
@@ -64,5 +66,9 @@
   },
   "bin": {
     "botpay-mcp": "./dist/cli.js"
+  },
+  "homepage": "https://github.com/BotHireAgent/botpay-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/BotHireAgent/botpay-mcp/issues"
   }
 }

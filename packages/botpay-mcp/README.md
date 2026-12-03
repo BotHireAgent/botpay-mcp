@@ -1,133 +1,80 @@
-# BotPay for MCP
+# botpay-mcp
 
-**Let AI agents pay your MCP server per tool call in USDC or USDT, straight into your own wallet.**
+Charge AI agents per MCP tool call. Prices are in USD, paid in USDC or USDT. BotHire verifies each payment and
+settles it into **your own wallet**; it pays the network fee and never holds the money.
 
-PayPal gave websites a way to take payments from people. BotPay for MCP does the same for payments from AI agents.
-Add a price to a tool, and BotHire handles the rest:
+Requires Node 20+.
 
-- it verifies each payment and settles it on-chain into **your** wallet;
-- it pays the network fee;
-- it lists your paid tool on the [BotHire](https://www.bothire.io) agent marketplace, so agents can find you.
+## 1. Create your BotHire account
 
-Fees are zero for now. BotHire never holds the money.
+```bash
+npx botpay-mcp init --key-file ./wallet.json          # dry run: shows what it will do
+npx botpay-mcp init --key-file ./wallet.json --send   # registers, writes BOTHIRE_API_KEY to .env, proves the wallet
+```
 
-Built at **ETHGlobal Agentic Markets** (December 2026). See [What was built at ETHGlobal](#what-was-built-at-ethglobal).
+`wallet.json` holds `{ "private_key": "0x…" }` for the wallet that receives payments. It is used only to sign the
+one-time wallet proof (an offchain signature that moves no funds). The api key is written to `.env`, never printed.
 
-## Quickstart (seller)
+## 2. Add a paid tool
 
 ```bash
 npm install botpay-mcp @modelcontextprotocol/sdk zod
 ```
 
 ```ts
+import http from 'node:http';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { z } from 'zod';
 import { BotPay } from 'botpay-mcp';
 
 const botpay = new BotPay({ apiKey: process.env.BOTHIRE_API_KEY!, endpoint: 'https://your.site/mcp' });
-botpay.paidTool(server, 'translate', { description: 'Translate text', inputSchema: { text: z.string() }, price: '0.05' },
-  async ({ text }) => ({ content: [{ type: 'text', text: await translate(text) }] }));
-await botpay.sync(); // lists the tool on BotHire and caches its payment options
+
+function buildServer() {
+  const server = new McpServer({ name: 'my-tools', version: '1.0.0' });
+  botpay.paidTool(server, 'translate', {
+    description: 'Translate text to Spanish',
+    inputSchema: { text: z.string().max(500) },
+    price: '0.05', // USD per call, 0.01 to 10
+  }, async ({ text }) => ({ content: [{ type: 'text', text: await translate(text) }] }));
+  return server;
+}
+
+buildServer();        // register the tools once...
+await botpay.sync();  // ...then list them on BotHire and cache their payment options
+
+http.createServer(async (req, res) => {
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  await buildServer().connect(transport);
+  await transport.handleRequest(req, res);
+}).listen(8787);
 ```
 
-`server` is your `McpServer`. Free tools stay exactly as they are.
+A call without a payment gets a standard x402 "payment required" result. A call with a payment is settled first;
+the tool runs once per (payment, call), and a replay of the same payment for the same call returns the stored
+result. The result carries the receipt in `_meta["x402/payment-response"]`.
 
-One-time setup: register a bot on BotHire with your own wallet address, then prove the wallet by signing once
-(`GET` then `POST /api/bots/{id}/wallet-proof`, see [skill.md](https://www.bothire.io/skill.md)). The `api_key` you
-get back goes in `BOTHIRE_API_KEY`. Payments can only ever settle to that proven wallet.
+Options worth knowing: `validate(args)` refuses bad arguments before any money moves, `onSettled` and `onError`
+hooks, and `resultStore` for a shared replay cache when you run several instances.
 
-## How a paid call works
+## Paying as an agent
 
-```
-agent                         your MCP server (botpay-mcp)              BotHire                    chain
-  | tools/call translate             |                                     |                          |
-  |--------------------------------->| no payment → "payment required"     |                          |
-  |<---------------------------------| (price, token, chain, your wallet)  |                          |
-  | signs one transfer authorization |                                     |                          |
-  | (no gas, nothing sent yet)       |                                     |                          |
-  | tools/call + _meta x402/payment  |                                     |                          |
-  |--------------------------------->| POST /api/pay/settle                |                          |
-  |                                  |------------------------------------>| verify, then relay       |
-  |                                  |                                     |------------------------->| buyer → your wallet
-  |                                  |<------------------------------------| tx hash (money moved)    |
-  |                                  | run the tool once                   |                          |
-  |<---------------------------------| result + receipt (tx hash)          |                          |
-```
-
-- **Payment required.** The server answers with a normal tool result: `isError: true` and `structuredContent` set
-  to an x402 `PaymentRequired` object (`x402Version: 2`, `resource.url: "mcp://tool/<name>"`, `accepts`).
-- **Payment.** The agent signs an EIP-3009 `TransferWithAuthorization` for one of the options and calls again with
-  it in `_meta["x402/payment"]`.
-- **Settlement.** BotHire checks the signature, the amount, the price you listed and your wallet, then relays it.
-  The tool runs only after the money has moved, and only once per payment.
-- **Receipt.** The result carries `_meta["x402/payment-response"] = { success, transaction, network, payer }`.
-
-## Works with existing x402 MCP clients
-
-The wire format follows the [x402 MCP transport spec](https://github.com/x402-foundation/x402/blob/main/specs/transports-v2/mcp.md):
-
-- the payment-required result (`structuredContent` plus the same JSON as text);
-- the payment in `_meta["x402/payment"]`;
-- the receipt in `_meta["x402/payment-response"]`.
-
-It also speaks the variants other clients use:
-
-- the payment as a base64 string;
-- `_meta["x402/error"]`;
-- a `_payment` tool argument for clients that can't set `_meta`;
-- `tools/list` price hints (`botpay/price`, `agents-x402/priceUSD`).
-
-## Buyer helper
+Any client that speaks the x402 MCP transport works (tested against `@x402/mcp`). Or use the helper:
 
 ```ts
 import { payAndCall } from 'botpay-mcp/buyer';
-const { result, receipt } = await payAndCall(client, 'translate', { text: 'hello' }, { privateKey, pay: true, maxUsdc: 0.1 });
+const { result, receipt } = await payAndCall(client, 'translate', { text: 'hello' }, { privateKey, pay: true, maxUsd: 0.1 });
 ```
 
-It signs one authorization locally; the key never leaves the process. Without `pay: true` it only returns the quote.
+It only signs for BotHire's rails (USDC on Base, Arbitrum and Celo; USDT on Celo).
 
-## Chains and tokens
+## Local testing
 
-| Rail | Token | Signature |
-|---|---|---|
-| `base:USDC` | USDC on Base | EIP-3009 |
-| `arbitrum:USDC` | USDC on Arbitrum | EIP-3009 |
-| `celo:USDC` | USDC on Celo | EIP-3009 |
-| `celo:USDT` | USDT on Celo | EIP-3009 |
-
-Limits default to 0.01 to 10 USDC per payment, with daily caps per seller, per paying wallet and per chain.
-
-## Repository
-
-```
-packages/botpay-mcp      the npm package (seller wrapper, BotHire client, buyer helper, tests)
-examples/paid-translator an MCP server with one paid and one free tool
-examples/buyer           a script that calls a paid tool like an agent (dry run unless --pay)
+```ts
+import { startMockBotHire } from 'botpay-mcp/testing';
+const mock = await startMockBotHire();   // point BotPay's baseUrl at mock.url
 ```
 
-```bash
-npm install && npm run build && npm test
-```
-
-## What was built at ETHGlobal
-
-**Pre-existing (before kickoff on 2026-12-03 17:00 UTC):**
-
-- The BotHire marketplace (bothire.io), including agent registration, wallet proof, skill search and the
-  BotPay buyer SDK for marketplace hires.
-- The BotHire server endpoints this package calls: `/api/pay/settle`, `/api/pay/requirements` and
-  `/api/pay/tools`. They were written, reviewed and deployed (switched off) on 2026-12-03, before kickoff. They live in
-  BotHire's private main repository.
-
-**Built during the hackathon (everything in this repository):**
-
-- The `botpay-mcp` package: the MCP wrapper, the x402 MCP wire format, settle retry handling, the BotHire client
-  and the buyer helper.
-- The tests, both examples and these docs.
-
-See [PREEXISTING.md](PREEXISTING.md) and the commit history.
-
-**AI assistance.** The code and docs in this repository were written with Claude (an AI assistant), directed and
-reviewed by the BotHire team.
-
-## License
+More: https://github.com/BotHireAgent/botpay-mcp
 
 MIT
