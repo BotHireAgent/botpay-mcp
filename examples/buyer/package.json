@@ -1,0 +1,9 @@
+{
+  "name": "example-buyer",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "botpay-mcp": "*",
+    "@modelcontextprotocol/sdk": "1.32.2"
+  }
+}

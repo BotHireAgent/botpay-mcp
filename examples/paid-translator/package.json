@@ -1,0 +1,11 @@
+{
+  "name": "example-paid-translator",
+  "private": true,
+  "type": "module",
+  "scripts": { "start": "node server.mjs" },
+  "dependencies": {
+    "botpay-mcp": "*",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "^4.0.0"
+  }
+}
