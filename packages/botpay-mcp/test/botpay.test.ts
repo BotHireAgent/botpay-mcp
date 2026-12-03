@@ -55,6 +55,18 @@ async function setup(settleReplies: Reply[] | ((body: any) => Reply)) {
   return { client, handler, fetchMock, settleBodies };
 }
 
+/** A real EIP-3009 payment for the Celo USDC option above. */
+async function signed(account: ReturnType<typeof privateKeyToAccount>, nonce: `0x${string}`, to = SELLER) {
+  const authorization = { from: account.address, to, value: '50000', validAfter: '0', validBefore: '9999999999', nonce };
+  const signature = await account.signTypedData({
+    domain: { name: 'USDC', version: '2', chainId: 42220, verifyingContract: '0xcebA9300f2b948710d2653dD7B07f33A8B32118C' },
+    types: { TransferWithAuthorization: [{ name: 'from', type: 'address' }, { name: 'to', type: 'address' }, { name: 'value', type: 'uint256' }, { name: 'validAfter', type: 'uint256' }, { name: 'validBefore', type: 'uint256' }, { name: 'nonce', type: 'bytes32' }] },
+    primaryType: 'TransferWithAuthorization',
+    message: { from: account.address, to: to as `0x${string}`, value: 50000n, validAfter: 0n, validBefore: 9999999999n, nonce },
+  });
+  return { x402Version: 2, payload: { signature, authorization } };
+}
+
 const payment = { x402Version: 2, payload: { signature: '0x' + 'cd'.repeat(65), authorization: { from: OK.payer, to: SELLER, value: '50000', validAfter: '0', validBefore: '9999999999', nonce: '0x' + '01'.repeat(32) } } };
 
 describe('seller wrapper', () => {
@@ -124,13 +136,15 @@ describe('seller wrapper', () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
-  it('a replayed settlement with no stored result never runs the tool again', async () => {
-    const { client, handler } = await setup([{ status: 200, body: { ...OK, replayed: true } }]);
+  it('a replayed settlement the tool never ran for (lost answer) runs the tool once', async () => {
+    const { client, handler } = await setup([{ status: 200, body: { ...OK, replayed: true } }, { status: 200, body: { ...OK, replayed: true } }]);
     const r: any = await client.callTool({ name: 'translate', arguments: { text: 'hi' }, _meta: { 'x402/payment': payment } } as any);
-    expect(r.isError).toBe(true);
-    expect(r.content[0].text).toMatch(/already used/);
-    expect(handler).not.toHaveBeenCalled();
+    expect(r.isError).toBeFalsy();
+    expect(r.content[0].text).toBe('translated: hi');
     expect(r._meta['x402/payment-response'].replayed).toBe(true);
+    const again: any = await client.callTool({ name: 'translate', arguments: { text: 'hi' }, _meta: { 'x402/payment': payment } } as any);
+    expect(again.content[0].text).toBe('translated: hi');
+    expect(handler).toHaveBeenCalledTimes(1);
   });
 
   it('the same payment for the same call returns the stored result, the tool runs once', async () => {
@@ -139,7 +153,8 @@ describe('seller wrapper', () => {
     const b: any = await client.callTool({ name: 'translate', arguments: { text: 'hi' }, _meta: { 'x402/payment': payment } } as any);
     expect(b.content[0].text).toBe(a.content[0].text);
     expect(handler).toHaveBeenCalledTimes(1);
-    expect(settleBodies).toHaveLength(1);
+    // BotHire re-checks the payment before any stored result is handed out.
+    expect(settleBodies).toHaveLength(2);
   });
 
   it('concurrent calls with the same payment run the tool once', async () => {
@@ -155,14 +170,16 @@ describe('seller wrapper', () => {
     const sc = { status: 402, body: { ok: false, error: 'confirming', code: 'still_confirming', retry_after_seconds: 1 } };
     let firstDone = false;
     const { client, handler, settleBodies } = await setup(() => (firstDone ? { status: 200, body: OK } : sc));
-    const first: any = await client.callTool({ name: 'translate', arguments: { text: 'hi' }, _meta: { 'x402/payment': payment } } as any);
+    const buyer = privateKeyToAccount(generatePrivateKey());
+    const p1 = await signed(buyer, '0x' + '01'.repeat(32));
+    const first: any = await client.callTool({ name: 'translate', arguments: { text: 'hi' }, _meta: { 'x402/payment': p1 } } as any);
     expect(first.structuredContent.code).toBe('still_confirming');
     expect(first.structuredContent.error).not.toMatch(/same payment/);
     firstDone = true;
-    const second = { ...payment, payload: { ...payment.payload, authorization: { ...payment.payload.authorization, nonce: '0x' + '02'.repeat(32) } } };
-    const r: any = await client.callTool({ name: 'translate', arguments: { text: 'hi' }, _meta: { 'x402/payment': second } } as any);
+    const p2 = await signed(buyer, '0x' + '02'.repeat(32));
+    const r: any = await client.callTool({ name: 'translate', arguments: { text: 'hi' }, _meta: { 'x402/payment': p2 } } as any);
     expect(r.isError).toBeFalsy();
-    expect(settleBodies[settleBodies.length - 1].payment).toEqual(payment);
+    expect(settleBodies[settleBodies.length - 1].payment).toEqual(p1);
     expect(handler).toHaveBeenCalledTimes(1);
   });
 

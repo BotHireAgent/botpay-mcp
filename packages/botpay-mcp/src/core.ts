@@ -1,6 +1,7 @@
 // Core pieces shared by the seller wrapper and the buyer helper: the BotHire API client, the wire
 // format of a paid MCP call (x402 MCP transport), and the call_id that ties a payment to one tool call.
 import { createHash } from 'node:crypto';
+import { getAddress, verifyTypedData } from 'viem';
 
 export const DEFAULT_BOTHIRE_URL = 'https://www.bothire.io';
 
@@ -71,6 +72,8 @@ export interface SettleFail {
   retryable?: boolean;
   retry_after_seconds?: number;
   status: number;
+  /** 'bothire' when BotHire itself answered; 'local' when we couldn't reach it (timeout, network error, 5xx). */
+  source?: 'bothire' | 'local';
 }
 
 /** Deterministic JSON: object keys sorted, no whitespace (matches BotHire's call_id rule). */
@@ -93,6 +96,9 @@ export function callId(tool: string, args: Record<string, unknown> | undefined):
   void _payment;
   return createHash('sha256').update(canonicalJson({ tool, arguments: rest })).digest('hex');
 }
+
+/** Tool names BotHire accepts (same rule as its /api/pay/tools). */
+export const TOOL_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 
 /** The resource URL x402 MCP clients expect for a tool. */
 export const toolResourceUrl = (tool: string) => `mcp://tool/${tool}`;
@@ -141,6 +147,40 @@ export function extractPayment(meta: Record<string, unknown> | undefined, args: 
   const a = args?._payment;
   if ((typeof a === 'string' || (a && typeof a === 'object')) && decodePayment(a)) return a;
   return null;
+}
+
+const CHAIN_IDS: Record<string, number> = { 'eip155:8453': 8453, 'eip155:42161': 42161, 'eip155:42220': 42220 };
+const TWA_TYPES = {
+  TransferWithAuthorization: [
+    { name: 'from', type: 'address' }, { name: 'to', type: 'address' }, { name: 'value', type: 'uint256' },
+    { name: 'validAfter', type: 'uint256' }, { name: 'validBefore', type: 'uint256' }, { name: 'nonce', type: 'bytes32' },
+  ],
+} as const;
+
+/**
+ * True when the payment's EIP-3009 signature really was made by `authorization.from` for one of these payment
+ * options. Used before trusting a payment's claimed payer locally (BotHire always re-checks on settle).
+ */
+export async function paymentSignedByPayer(p: unknown, accepts: Accept[]): Promise<boolean> {
+  const d = decodePayment(p);
+  if (!d) return false;
+  const a: any = d.payload?.authorization ?? (d as any).authorization;
+  const sig = (d.payload?.signature ?? (d as any).signature) as `0x${string}`;
+  for (const acc of accepts) {
+    const chainId = CHAIN_IDS[acc.network];
+    if (!chainId || !acc.extra?.name || !acc.extra?.version) continue;
+    try {
+      const ok = await verifyTypedData({
+        address: getAddress(a.from),
+        domain: { name: acc.extra.name, version: acc.extra.version, chainId, verifyingContract: getAddress(acc.asset) },
+        types: TWA_TYPES, primaryType: 'TransferWithAuthorization',
+        message: { from: getAddress(a.from), to: getAddress(a.to), value: BigInt(a.value), validAfter: BigInt(a.validAfter ?? 0), validBefore: BigInt(a.validBefore ?? 0), nonce: a.nonce },
+        signature: sig,
+      });
+      if (ok) return true;
+    } catch { /* malformed for this option: try the next */ }
+  }
+  return false;
 }
 
 /** Keep only the spec fields of a BotHire payment option (what buyers see and sign). */
@@ -264,9 +304,19 @@ export class BotHireClient {
     const r = await this.call('/api/pay/tools', { method: 'POST', body: JSON.stringify({ tools, sync: opts.sync ?? true, reactivate: opts.reactivate ?? true }) });
     if (r.status !== 200 || !r.body?.ok) {
       const detail = Array.isArray(r.body?.errors) ? ` ${JSON.stringify(r.body.errors)}` : '';
-      throw new Error(`botpay-mcp: listing tools failed (${r.status} ${r.body?.code || ''}: ${r.body?.error || 'no body'})${detail}`);
+      const err: any = new Error(`botpay-mcp: listing tools failed (${r.status} ${r.body?.code || ''}: ${r.body?.error || 'no body'})${detail}`);
+      err.code = r.body?.code;
+      err.errors = r.body?.errors;
+      throw err;
     }
     return r.body;
+  }
+
+  /** Rails BotHire can settle right now (from /api/pay/requirements). */
+  async liveRails(signal?: AbortSignal): Promise<string[]> {
+    const r = await this.call('/api/pay/requirements?price_usdc=0.01', { signal });
+    const rails = r.body?.live_rails;
+    return Array.isArray(rails) ? rails.map(String) : [];
   }
 
   /**
@@ -279,20 +329,20 @@ export class BotHireClient {
     try {
       r = await this.call('/api/pay/settle', { method: 'POST', body: JSON.stringify(body), signal: opts.signal, timeoutMs: opts.timeoutMs });
     } catch (e) {
-      if (opts.signal?.aborted) return { ok: false, error: 'the call was cancelled', code: 'cancelled_by_caller', charged: 'unknown', retryable: true, status: 0 };
-      return { ok: false, error: `could not reach BotHire: ${(e as Error).message}`, code: 'still_confirming', charged: 'unknown', retryable: true, retry_after_seconds: 5, status: 0 };
+      if (opts.signal?.aborted) return { ok: false, error: 'the call was cancelled', code: 'cancelled_by_caller', charged: 'unknown', retryable: true, status: 0, source: 'local' };
+      return { ok: false, error: `could not reach BotHire: ${(e as Error).message}`, code: 'still_confirming', charged: 'unknown', retryable: true, retry_after_seconds: 5, status: 0, source: 'local' };
     }
     if (r.status === 200 && r.body?.ok) return r.body as SettleOk;
     // Per-IP/per-key rate limiting is transient; daily quotas (also 429) are final for today.
     if (r.status === 429 && (!r.body?.code || r.body.code === 'rate_limited')) {
-      return { ok: false, error: r.body?.error || 'rate limited', code: 'rate_limited', charged: r.body?.charged ?? 'unknown', retryable: true, retry_after_seconds: r.body?.retry_after_seconds ?? 5, status: 429 };
+      return { ok: false, error: r.body?.error || 'rate limited', code: 'rate_limited', charged: r.body?.charged ?? 'unknown', retryable: true, retry_after_seconds: r.body?.retry_after_seconds ?? 5, status: 429, source: 'bothire' };
     }
     if (r.status >= 500 && r.body?.code !== 'rail_unavailable') {
-      return { ok: false, error: r.body?.error || `BotHire answered ${r.status}`, code: 'still_confirming', charged: 'unknown', retryable: true, retry_after_seconds: 5, status: r.status };
+      return { ok: false, error: r.body?.error || `BotHire answered ${r.status}`, code: 'still_confirming', charged: 'unknown', retryable: true, retry_after_seconds: 5, status: r.status, source: 'local' };
     }
     return {
       ok: false, error: r.body?.error || `BotHire answered ${r.status}`, code: r.body?.code || 'not_settled', charged: r.body?.charged,
-      retryable: r.body?.retryable, retry_after_seconds: r.body?.retry_after_seconds, status: r.status,
+      retryable: r.body?.retryable, retry_after_seconds: r.body?.retry_after_seconds, status: r.status, source: 'bothire',
     };
   }
 }

@@ -4,8 +4,8 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
-  Accept, asciiSafe, BotHireClient, callId, extractPayment, META_PAYMENT_RESPONSE, PaymentRequired, paymentNonce, paymentRequiredResult,
-  Rail, RAILS, SettleFail, SettleOk, specAccept, toolResourceUrl, withTimeout,
+  Accept, asciiSafe, BotHireClient, callId, decodePayment, extractPayment, META_PAYMENT_RESPONSE, PaymentRequired, paymentNonce, paymentRequiredResult, paymentSignedByPayer,
+  Rail, RAILS, SettleFail, SettleOk, specAccept, TOOL_NAME_RE, toolResourceUrl, withTimeout,
 } from './core.js';
 
 export * from './core.js';
@@ -43,7 +43,10 @@ export interface BotPayOptions {
   endpoint: string;
   /** BotHire base URL (default https://www.bothire.io; http is allowed only for localhost). */
   baseUrl?: string;
-  /** How long one tool call may wait for a payment that is still confirming (default 45s, below the MCP SDK's 60s request timeout). */
+  /**
+   * Total time one paid call may take before answering "still confirming", counted from when the request arrives
+   * (default 45s, below the MCP SDK's 60s request timeout).
+   */
   maxConfirmWaitMs?: number;
   /** Timeout of each request to BotHire (default 15s). */
   requestTimeoutMs?: number;
@@ -51,8 +54,14 @@ export interface BotPayOptions {
   requirementsTtlMs?: number;
   /** Accept the payment in a `_payment` tool argument, for clients that can't set `_meta` (default true). */
   acceptPaymentArgument?: boolean;
-  /** Where paid results are cached for replays (default in-memory, 1 hour). */
+  /**
+   * Where paid results are kept, so a retry of a call that already ran gets its result back (default in-memory).
+   * Results are bound to the MCP session when the transport has one. On a server without sessions, someone who
+   * copies the full signed payment from the chain AND sends the exact same arguments within the TTL can read the
+   * same result; keep the TTL short if results are sensitive.
+   */
   resultStore?: ResultStore;
+  /** How long paid results are kept (default 10 minutes). */
   resultTtlMs?: number;
   fetch?: typeof fetch;
   /** Called after a payment settles, before the tool runs. Errors here are reported to onError and ignored. */
@@ -89,7 +98,17 @@ export const MAX_PRICE_USD = 10;
 /** Settle codes that mean our cached payment options are stale (price, wallet or rails changed on BotHire). */
 const STALE_CODES = new Set(['payto_mismatch', 'amount_mismatch', 'unsupported_rail']);
 /** Settle codes caused by the buyer's payment itself (everything else is worth telling the seller about). */
-const BUYER_CODES = new Set(['invalid_signature', 'insufficient_funds', 'expired', 'self_payment', 'already_settled', 'already_used', 'cancelled', 'reverted', 'amount_mismatch', 'amount_out_of_range', 'network_mismatch']);
+const BUYER_CODES = new Set(['invalid_signature', 'insufficient_funds', 'expired', 'self_payment', 'already_settled', 'already_used', 'cancelled', 'reverted', 'amount_mismatch', 'amount_out_of_range', 'network_mismatch', 'payer_limit']);
+/** Pending payments are remembered this long, and at most this many at once. */
+const PENDING_TTL_MS = 30 * 60_000;
+const PENDING_MAX = 1000;
+const STARTED_SUFFIX = ':started';
+
+/** Human label for the tokens a tool accepts: "USDC", "USDT" or "USDC or USDT". */
+function tokenLabel(accept: readonly string[]): string {
+  const t = new Set(accept.map((r) => r.split(':')[1]));
+  return [...t].sort().join(' or ');
+}
 
 /** Sleep that stops early when the signal aborts. */
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -122,7 +141,10 @@ export class BotPay {
   private readonly tools = new Map<string, Registered>();
   /** One call at a time per payment nonce: concurrent duplicates wait for the first and then see its result. */
   private readonly nonceLocks = new Map<string, Promise<void>>();
-  /** call_id -> the first payment that is still confirming for that call (buyers that re-sign on every retry). */
+  /**
+   * (payer, call_id) -> the first payment BotHire said is still confirming for that call, so a buyer that re-signs
+   * on every retry pays once. Keyed by the payer, so one buyer's payment is never reused for another.
+   */
   private readonly pending = new Map<string, { payment: unknown; at: number }>();
 
   constructor(opts: BotPayOptions) {
@@ -131,7 +153,7 @@ export class BotPay {
     this.endpoint = opts.endpoint;
     this.maxWait = opts.maxConfirmWaitMs ?? 45_000;
     this.reqTtl = opts.requirementsTtlMs ?? 5 * 60_000;
-    this.resultTtl = opts.resultTtlMs ?? 60 * 60_000;
+    this.resultTtl = opts.resultTtlMs ?? 10 * 60_000;
     this.acceptArg = opts.acceptPaymentArgument ?? true;
     this.store = opts.resultStore ?? new MemoryResultStore();
     this.onSettled = opts.onSettled;
@@ -148,6 +170,7 @@ export class BotPay {
    * payment for the same call returns the stored result instead of running the tool again.
    */
   paidTool(server: McpServer, name: string, cfg: PaidToolConfig, handler: Handler) {
+    if (!TOOL_NAME_RE.test(name)) throw new Error(`botpay-mcp: tool name ${JSON.stringify(name)} must be 1-64 of [A-Za-z0-9_.-]`);
     const price = Number(cfg.price);
     if (!Number.isFinite(price) || price < MIN_PRICE_USD || price > MAX_PRICE_USD) {
       throw new Error(`botpay-mcp: price for ${name} must be between ${MIN_PRICE_USD} and ${MAX_PRICE_USD} USD (got ${cfg.price})`);
@@ -164,7 +187,7 @@ export class BotPay {
       : shape;
     server.registerTool(name, {
       title: cfg.title,
-      description: `${cfg.description} (Paid: $${price} per call in USDC or USDT, settled by BotHire.)`,
+      description: `${cfg.description} (Paid: $${price} per call in ${tokenLabel(accept)}, settled by BotHire.)`,
       inputSchema,
       _meta: {
         'botpay/price': { usd: String(cfg.price), accept },
@@ -182,7 +205,18 @@ export class BotPay {
       mcp_endpoint: this.endpoint, accept: t.cfg.accept, ...(t.cfg.listingSchema ? { input_schema: t.cfg.listingSchema } : {}),
     }));
     if (!tools.length) return { ok: true, tools: [] };
-    const res = await this.client.syncTools(tools, { sync: true });
+    let res: any;
+    try {
+      res = await this.client.syncTools(tools, { sync: true });
+    } catch (e) {
+      // A rail you accept may be switched off on BotHire right now: list the tools on the rails that are live.
+      const live = await this.client.liveRails().catch(() => [] as string[]);
+      if (!live.length) throw e;
+      const narrowed = tools.map((t) => ({ ...t, accept: (t.accept as string[]).filter((r) => live.includes(r)) }));
+      if (narrowed.some((t) => !t.accept.length) || narrowed.every((t, i) => t.accept.length === (tools[i].accept as string[]).length)) throw e;
+      res = await this.client.syncTools(narrowed, { sync: true });
+      this.report('requirements', '*', `some rails are not live on BotHire; listed only on ${live.join(', ')}`);
+    }
     for (const t of this.tools.values()) { t.accepts = (await this.client.requirements(t.name)).accepts; t.fetchedAt = Date.now(); }
     return res;
   }
@@ -205,29 +239,63 @@ export class BotPay {
   }
 
   /** Run `fn` while holding the lock for this nonce (calls with the same nonce run one after another). */
-  private async withNonceLock<T>(nonce: string, fn: () => Promise<T>): Promise<T> {
+  private async withNonceLock<T>(nonce: string, signal: AbortSignal | undefined, fn: () => Promise<T>, onAbort: () => T): Promise<T> {
     if (!nonce) return fn();
     const prev = this.nonceLocks.get(nonce) ?? Promise.resolve();
     let release!: () => void;
     const mine = new Promise<void>((r) => { release = r; });
     const chain = prev.then(() => mine);
     this.nonceLocks.set(nonce, chain);
-    await prev;
-    try { return await fn(); } finally {
+    try {
+      // Wait for an earlier call with this payment, unless our caller gives up first.
+      if (signal) {
+        if (signal.aborted) return onAbort();
+        let off!: () => void;
+        const aborted = new Promise<'aborted'>((r) => { off = () => r('aborted'); signal.addEventListener('abort', off, { once: true }); });
+        const won = await Promise.race([prev.then(() => 'ok' as const), aborted]);
+        signal.removeEventListener('abort', off);
+        if (won === 'aborted') return onAbort();
+      } else {
+        await prev;
+      }
+      return await fn();
+    } finally {
       release();
       if (this.nonceLocks.get(nonce) === chain) this.nonceLocks.delete(nonce);
     }
   }
 
+  private rememberPending(key: string, payment: unknown) {
+    const now = Date.now();
+    this.pending.delete(key);
+    this.pending.set(key, { payment, at: now });
+    if (this.pending.size > PENDING_MAX) {
+      for (const [k, v] of this.pending) if (now - v.at > PENDING_TTL_MS) this.pending.delete(k);
+      while (this.pending.size > PENDING_MAX) this.pending.delete(this.pending.keys().next().value as string);
+    }
+  }
+
+  private async storeGet(key: string, tool: string): Promise<unknown | undefined> {
+    try { return await this.store.get(key); } catch (e) { this.report('hook', tool, `result store read failed: ${(e as Error).message}`); return undefined; }
+  }
+
+  private async storeSet(key: string, value: unknown, tool: string) {
+    try { await this.store.set(key, value, this.resultTtl); } catch (e) { this.report('hook', tool, `result store write failed: ${(e as Error).message}`); }
+  }
+
   private async handle(reg: Registered, rawArgs: Record<string, unknown>, extra: any, handler: Handler) {
+    const arrived = Date.now();
+    const deadline = arrived + this.maxWait;
+    const left = () => Math.max(0, deadline - Date.now());
     const signal: AbortSignal | undefined = extra?.signal;
+    const sessionId = typeof extra?.sessionId === 'string' ? extra.sessionId : '';
     const { _payment, ...args } = rawArgs || {};
     const payment = extractPayment(extra?._meta, rawArgs, this.acceptArg);
     void _payment;
 
     let accepts: Accept[];
     try {
-      accepts = await this.acceptsFor(reg, signal);
+      accepts = await this.acceptsFor(reg, withTimeout(Math.max(left(), 1000), signal));
     } catch (e) {
       this.report('requirements', reg.name, (e as Error).message, (e as any).code);
       return { isError: true, content: [{ type: 'text' as const, text: 'Payments for this tool are unavailable right now. Please try again later.' }] };
@@ -241,39 +309,47 @@ export class BotPay {
     }
 
     const cid = callId(reg.name, args);
-    // A client that signs a fresh payment on every retry must not pay twice while the first is still confirming.
-    const prior = this.pending.get(cid);
-    const effective = prior && Date.now() - prior.at < 30 * 60_000 ? prior.payment : payment;
+    const decoded = decodePayment(payment);
+    const auth: any = decoded ? (decoded.payload?.authorization ?? (decoded as any).authorization) : null;
+    const from = typeof auth?.from === 'string' ? auth.from.toLowerCase() : '';
+    // A client that signs a fresh payment on every retry must not pay twice while its first is still confirming:
+    // reuse that first payment, but only for the same payer and the same call.
+    const pendingKey = from ? `${from}:${cid}` : '';
+    const prior = pendingKey ? this.pending.get(pendingKey) : undefined;
+    let effective: unknown = payment;
+    if (prior) {
+      if (Date.now() - prior.at >= PENDING_TTL_MS) this.pending.delete(pendingKey);
+      // Only the real payer may pick up their own pending payment: check this payment's signature locally first.
+      else if (await paymentSignedByPayer(payment, accepts)) effective = prior.payment;
+    }
     const nonce = paymentNonce(effective);
-    const resultKey = `${nonce}:${cid}`;
 
-    return this.withNonceLock(nonce, async () => {
-      if (nonce) {
-        const cached = await this.store.get(resultKey);
-        if (cached !== undefined) return cached;
-      }
+    const cancelled = () => paymentRequiredResult(this.required(reg, accepts, 'The call was cancelled before the payment was processed.', { code: 'cancelled_by_caller', retryable: true, charged: 'unknown' }));
+
+    return this.withNonceLock(nonce, signal, async () => {
+      // BotHire re-verifies the payment (signature, payee, amount, tool and call) on every request, so a stored result
+      // is only ever handed out after BotHire has accepted this exact payment for this exact call.
       const body = { payment: effective, accepts, tool_name: reg.name, call_id: cid };
-      const deadline = Date.now() + this.maxWait;
-      const left = () => Math.max(0, deadline - Date.now());
-      let out: SettleOk | SettleFail = await this.client.settle(body, { signal: withTimeout(Math.max(left(), 1000), signal) });
-      let wasConfirming = !out.ok && out.code === 'still_confirming';
+      let out: SettleOk | SettleFail = await this.client.settle(body, { signal, timeoutMs: Math.max(left(), 1000) });
       while (!out.ok && (out.code === 'still_confirming' || out.code === 'rate_limited') && left() > 1000 && !signal?.aborted) {
         // Leave room for one more attempt before the deadline.
         await sleep(Math.min(Math.max((out.retry_after_seconds ?? 5) * 1000, 1000), Math.max(0, left() - 500)), signal);
         if (signal?.aborted || left() <= 0) break;
-        out = await this.client.settle(body, { signal: withTimeout(left(), signal) });
-        if (!out.ok && out.code === 'still_confirming') wasConfirming = true;
+        out = await this.client.settle(body, { signal, timeoutMs: Math.max(left(), 1000) });
       }
 
       if (!out.ok) {
-        const stillOpen = out.code === 'still_confirming' || out.code === 'cancelled_by_caller' || (out.code === 'rate_limited' && wasConfirming);
-        if (stillOpen) {
-          if (!this.pending.has(cid)) this.pending.set(cid, { payment: effective, at: Date.now() });
+        if (out.code === 'still_confirming' || out.code === 'rate_limited' || out.code === 'cancelled_by_caller') {
+          // Remember the payment so a buyer that re-signs on retry pays once. Only when BotHire said it is
+          // confirming, or we lost its answer (it may have relayed the payment), and only a payment whose signature
+          // really comes from its payer: a junk payment can never be pinned for anyone, and the key is per payer.
+          const maybeSent = out.code === 'still_confirming' && (out.source === 'bothire' || out.source === 'local');
+          if (maybeSent && pendingKey && await paymentSignedByPayer(effective, accepts)) this.rememberPending(pendingKey, effective);
           return paymentRequiredResult(this.required(reg, accepts,
-            'Your payment was sent and is still confirming. Call this tool again with the same arguments in a minute; you will not be charged twice.',
+            'Your payment is still confirming. Call this tool again with the same arguments in a minute; you will not be charged twice.',
             { code: 'still_confirming', retryable: true, charged: 'unknown' }));
         }
-        this.pending.delete(cid);
+        if (pendingKey) this.pending.delete(pendingKey);
         if (STALE_CODES.has(out.code)) reg.fetchedAt = 0;
         if (!BUYER_CODES.has(out.code)) this.report('settle', reg.name, out.error, out.code);
         return paymentRequiredResult(this.required(reg, accepts, out.error, {
@@ -281,17 +357,24 @@ export class BotPay {
         }));
       }
 
-      this.pending.delete(cid);
+      if (pendingKey) this.pending.delete(pendingKey);
       const receipt = { success: true, ...(out.tx_hash ? { transaction: out.tx_hash } : {}), network: out.network, payer: out.payer, ...(out.replayed ? { replayed: true } : {}) };
-      if (out.replayed) {
-        // Settled earlier for this exact call, but this process has no stored result (restart or another instance):
-        // never run the tool a second time for one payment.
+      // Results are bound to the payment, the call and (when the transport has one) the MCP session.
+      const base = `${nonce || 'nononce'}:${cid}`;
+      const resultKey = `${base}:${sessionId}`;
+      const startedKey = `${base}${STARTED_SUFFIX}`;
+      const cached = await this.storeGet(resultKey, reg.name);
+      if (cached !== undefined) return cached;
+      if (await this.storeGet(startedKey, reg.name) !== undefined) {
+        // The tool already ran (or is running) for this payment and call: never run it twice.
         return {
           isError: true,
-          content: [{ type: 'text' as const, text: 'This payment was already used for this exact call, and its result is no longer available here. Sign a new payment to run the tool again.' }],
+          content: [{ type: 'text' as const, text: 'This payment was already used for this exact call. Sign a new payment to run the tool again.' }],
           _meta: { [META_PAYMENT_RESPONSE]: receipt },
         };
       }
+      // First delivery (also after a lost answer from BotHire: "replayed" means settled before, not "already ran").
+      await this.storeSet(startedKey, { sessionId, at: Date.now() }, reg.name);
 
       if (this.onSettled) {
         try { await this.onSettled({ tool: reg.name, settlement: out }); } catch (e) { this.report('hook', reg.name, (e as Error).message); }
@@ -307,8 +390,8 @@ export class BotPay {
         ...(result || {}),
         _meta: { ...((result && result._meta) || {}), [META_PAYMENT_RESPONSE]: receipt, 'bothire/receipt': { ...(out.tx_hash ? { tx_hash: out.tx_hash } : {}), network: out.network } },
       };
-      if (nonce) await this.store.set(resultKey, final, this.resultTtl);
+      await this.storeSet(resultKey, final, reg.name);
       return final;
-    });
+    }, cancelled);
   }
 }
