@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { verifyTypedData } from 'viem';
 import { BotPay, callId, canonicalJson } from '../src/index.js';
-import { payAndCall, readPaymentRequired } from '../src/buyer.js';
+import { payAndCall, readPaymentRequired, signPayment } from '../src/buyer.js';
 
 const SELLER = '0x1111111111111111111111111111111111111111';
 const ACCEPTS = [
@@ -297,10 +297,22 @@ describe('buyer helper', () => {
     expect(valid).toBe(true);
   });
 
-  it('refuses to pay above maxUsdc', async () => {
+  it('refuses to pay above maxUsd', async () => {
     const { client } = await setup([]);
     await expect(payAndCall(client, 'translate', { text: 'hi' }, { maxUsd: 0.01, pay: true, privateKey: generatePrivateKey() })).rejects.toThrow(/maxUsd/);
     await expect(payAndCall(client, 'translate', { text: 'hi' }, { maxUsd: Number('abc'), pay: true, privateKey: generatePrivateKey() })).rejects.toThrow(/positive/);
+  });
+
+  it('refuses a reused payment whose signed amount or payee differs from its option', async () => {
+    const { client, settleBodies } = await setup([{ status: 200, body: OK }]);
+    const account = privateKeyToAccount(generatePrivateKey());
+    const accept = { scheme: 'exact' as const, network: 'eip155:42220', amount: '50000', asset: ACCEPTS[0].asset as `0x${string}`, payTo: SELLER as `0x${string}`, maxTimeoutSeconds: 600, extra: { name: 'USDC', version: '2' } };
+    const p = await signPayment(account, accept, 'mcp://tool/translate');
+    const cheap = { ...p, accepted: { ...p.accepted, amount: '10000' } };
+    await expect(payAndCall(client, 'translate', { text: 'hi' }, { payment: cheap })).rejects.toThrow(/does not match/);
+    const other = { ...p, accepted: { ...p.accepted, payTo: '0x3333333333333333333333333333333333333333' as `0x${string}` } };
+    await expect(payAndCall(client, 'translate', { text: 'hi' }, { payment: other })).rejects.toThrow(/does not match/);
+    expect(settleBodies).toHaveLength(0);
   });
 
   it('never signs for a token or domain outside the BotHire rails', async () => {

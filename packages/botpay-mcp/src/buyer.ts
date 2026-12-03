@@ -24,8 +24,6 @@ export interface PayOptions {
   prefer?: string[];
   /** Refuse to pay more than this many USD for one call (default 1). */
   maxUsd?: number;
-  /** @deprecated use maxUsd */
-  maxUsdc?: number;
   /** Sign and pay. Without it the helper only returns the quote it would have paid (dry run). */
   pay?: boolean;
   /** How many times to repeat the call with the same payment while it is still confirming or the transport fails (default 3). */
@@ -141,7 +139,7 @@ export async function signPayment(account: LocalAccount, accept: SpecAccept, res
  * reused for every retry (never a second signature), and any error thrown afterwards carries it.
  */
 export async function payAndCall(client: Client, name: string, args: Record<string, unknown>, opts: PayOptions = {}): Promise<PayResult> {
-  const max = opts.maxUsd ?? opts.maxUsdc ?? 1;
+  const max = opts.maxUsd ?? 1;
   if (!Number.isFinite(max) || max <= 0) throw new BotPayError('botpay-mcp: maxUsd must be a positive number');
 
   let payment = opts.payment;
@@ -161,6 +159,12 @@ export async function payAndCall(client: Client, name: string, args: Record<stri
     const k = knownRail(payment.accepted);
     if (!k) throw new BotPayError('botpay-mcp: the given payment is not for a known rail', payment);
     quote = { ...payment.accepted, rail: k.rail };
+    // The signed authorization is what moves money: it must match the option it claims to pay.
+    const auth = payment.payload?.authorization;
+    if (!auth || String(auth.value) !== String(payment.accepted.amount) || !isAddress(String(auth.to)) || !isAddress(String(payment.accepted.payTo))
+      || getAddress(auth.to) !== getAddress(payment.accepted.payTo)) {
+      throw new BotPayError("botpay-mcp: the given payment's signed amount or payee does not match its payment option", payment, quote);
+    }
     if (!(usdOf(quote) <= max)) throw new BotPayError(`botpay-mcp: the given payment is above maxUsd ($${max})`, payment, quote);
   }
 
