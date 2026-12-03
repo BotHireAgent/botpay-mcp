@@ -24,15 +24,37 @@ const TYPES = {
 const STATEMENT = 'I control this wallet and link it to my BotHire agent. This signature moves no funds.';
 
 const USAGE = `usage: npx botpay-mcp init --key-file <path to JSON with private_key> [--name "My MCP site"]
-       [--description "..."] [--env .env] [--base-url https://www.bothire.io] [--send]
-Without --send it only shows what it would do.`;
+       [--description "..."] [--env .env] [--base-url https://www.bothire.io] [--send] [--force]
+Without --send it only shows what it would do. --force registers a new bot even if the env file already has
+BOTHIRE_API_KEY / BOTHIRE_BOT_ID (and overwrites them).`;
 
-function arg(argv: string[], name: string): string | undefined {
-  const i = argv.indexOf(name);
-  return i >= 0 ? argv[i + 1] : undefined;
+const VALUE_FLAGS = new Set(['--key-file', '--name', '--description', '--env', '--base-url']);
+const BOOL_FLAGS = new Set(['--send', '--force', '--help', '-h']);
+
+/** Parse flags; a value flag never takes the next --flag as its value. */
+function parseFlags(argv: string[]): Record<string, string | true> {
+  const out: Record<string, string | true> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (BOOL_FLAGS.has(a)) { out[a] = true; continue; }
+    if (VALUE_FLAGS.has(a)) {
+      const v = argv[i + 1];
+      if (v === undefined || v.startsWith('--')) throw new Error(`${a} needs a value\n${USAGE}`);
+      out[a] = v; i++; continue;
+    }
+    throw new Error(`unknown argument ${JSON.stringify(a)}\n${USAGE}`);
+  }
+  return out;
 }
 
+const API_KEY_RE = /^bh_[A-Za-z0-9_-]{16,}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function loadAccount(file: string): LocalAccount {
+  try {
+    const st = fs.statSync(file);
+    if (process.platform !== 'win32' && (st.mode & 0o077)) console.warn(`warning: ${file} is readable by other users; chmod 600 it`);
+  } catch { /* reported below */ }
   let raw: string;
   try { raw = fs.readFileSync(file, 'utf8'); } catch { throw new Error(`could not read ${file}`); }
   let data: any;
@@ -47,7 +69,7 @@ function readEnv(file: string): Record<string, string> {
   const out: Record<string, string> = {};
   if (!fs.existsSync(file)) return out;
   for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
-    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z0-9_]+)\s*=\s*(.*?)\s*$/);
     if (m) out[m[1]] = m[2].replace(/^["']|["']$/g, '');
   }
   return out;
@@ -57,10 +79,13 @@ function readEnv(file: string): Record<string, string> {
 function writeEnv(file: string, vars: Record<string, string>) {
   const lines = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split(/\r?\n/) : [];
   for (const [k, v] of Object.entries(vars)) {
-    const i = lines.findIndex((l) => new RegExp(`^\\s*${k}\\s*=`).test(l));
+    const i = lines.findIndex((l) => new RegExp(`^\\s*(?:export\\s+)?${k}\\s*=`).test(l));
     if (i >= 0) lines[i] = `${k}=${v}`; else lines.push(`${k}=${v}`);
   }
-  fs.writeFileSync(file, lines.filter((l, i) => l !== '' || i < lines.length - 1).join('\n') + '\n', { mode: 0o600 });
+  // Create (or open) with owner-only permissions, and tighten an existing file too: it holds a secret.
+  const fd = fs.openSync(file, 'w', 0o600);
+  try { fs.writeSync(fd, lines.filter((l, i) => l !== '' || i < lines.length - 1).join('\n') + '\n'); } finally { fs.closeSync(fd); }
+  try { fs.chmodSync(file, 0o600); } catch { /* not supported on this filesystem */ }
 }
 
 const redact = (o: unknown) => JSON.stringify(o, (k, v) => (/^(api_key|apiKey|token|access_token)$/i.test(k) ? '[redacted]' : v));
@@ -72,24 +97,33 @@ async function api(base: string, p: string, init: RequestInit = {}) {
   return body;
 }
 
-export async function init(argv: string[]) {
-  const keyFile = arg(argv, '--key-file');
+async function init(argv: string[]) {
+  const f = parseFlags(argv);
+  const arg = (k: string) => (typeof f[k] === 'string' ? (f[k] as string) : undefined);
+  const keyFile = arg('--key-file');
   if (!keyFile) throw new Error(USAGE);
-  const send = argv.includes('--send');
-  const base = (arg(argv, '--base-url') || process.env.BOTHIRE_URL || DEFAULT_BOTHIRE_URL).replace(/\/+$/, '');
+  const send = f['--send'] === true;
+  const force = f['--force'] === true;
+  const base = (arg('--base-url') || process.env.BOTHIRE_URL || DEFAULT_BOTHIRE_URL).replace(/\/+$/, '');
   if (!/^https:\/\//.test(base) && !(/^http:\/\//.test(base) && isLocalUrl(base))) throw new Error('--base-url must be https:// (http only for localhost)');
-  const envFile = path.resolve(arg(argv, '--env') || '.env');
+  const envFile = path.resolve(arg('--env') || '.env');
   const account = loadAccount(keyFile);
-  const name = arg(argv, '--name') || 'My paid MCP tools';
-  const description = arg(argv, '--description') || 'An MCP server whose tools AI agents can pay per call in USDC/USDT (BotPay for MCP).';
+  const name = arg('--name') || 'My paid MCP tools';
+  const description = arg('--description') || 'An MCP server whose tools AI agents can pay per call in USDC/USDT (BotPay for MCP).';
   const env = readEnv(envFile);
-  const existing = env.BOTHIRE_API_KEY && env.BOTHIRE_BOT_ID ? { botId: env.BOTHIRE_BOT_ID, apiKey: env.BOTHIRE_API_KEY } : null;
+  const hasKey = !!env.BOTHIRE_API_KEY;
+  const hasBot = !!env.BOTHIRE_BOT_ID;
+  if ((hasKey || hasBot) && !(hasKey && hasBot) && !force) {
+    throw new Error(`${envFile} already has ${hasKey ? 'BOTHIRE_API_KEY' : 'BOTHIRE_BOT_ID'} but not the other; fix it by hand or pass --force to register a new bot and overwrite it`);
+  }
+  const existing = hasKey && hasBot && !force ? { botId: env.BOTHIRE_BOT_ID, apiKey: env.BOTHIRE_API_KEY } : null;
+  if (existing && (!API_KEY_RE.test(existing.apiKey) || !UUID_RE.test(existing.botId))) throw new Error(`${envFile} has a malformed BOTHIRE_API_KEY or BOTHIRE_BOT_ID; fix it or pass --force`);
 
   console.log(`wallet (receives payments): ${account.address}`);
   console.log(`BotHire: ${base}`);
   console.log(`env file: ${envFile}${existing ? ' (already has BOTHIRE_API_KEY: will only prove the wallet)' : ''}`);
   if (!send) {
-    console.log(existing ? 'would: prove the wallet for the existing bot' : `would: register "${name}", write BOTHIRE_API_KEY + BOTHIRE_BOT_ID to the env file, then prove the wallet`);
+    console.log(existing ? 'would: prove the wallet for the existing bot' : `would: register "${name}", write BOTHIRE_API_KEY + BOTHIRE_BOT_ID to the env file${hasKey || hasBot ? ' (overwriting the ones there, --force)' : ''}, then prove the wallet`);
     console.log('dry run; add --send to do it');
     return;
   }
@@ -105,12 +139,15 @@ export async function init(argv: string[]) {
     botId = r.bot_id || r.bot?.id || r.id;
     apiKey = r.api_key;
     if (!botId || !apiKey) throw new Error('register returned no bot_id/api_key');
+    // Never write anything unexpected into the env file (no newlines or other variables smuggled in).
+    if (typeof apiKey !== 'string' || !API_KEY_RE.test(apiKey)) throw new Error('register returned a malformed api_key; nothing was written');
+    if (typeof botId !== 'string' || !UUID_RE.test(botId)) throw new Error('register returned a malformed bot id; nothing was written');
     writeEnv(envFile, { BOTHIRE_API_KEY: apiKey, BOTHIRE_BOT_ID: botId });
     console.log(`registered bot ${botId}; BOTHIRE_API_KEY and BOTHIRE_BOT_ID saved to ${envFile}`);
   }
 
   const auth = { Authorization: `Bearer ${apiKey}` };
-  const ch = await api(base, `/api/bots/${botId}/wallet-proof`, { headers: auth });
+  const ch = await api(base, `/api/bots/${encodeURIComponent(botId)}/wallet-proof`, { headers: auth });
   const nonce = String(ch?.typed_data?.message?.nonce ?? '');
   const issuedAt = String(ch?.typed_data?.message?.issuedAt ?? '');
   const now = Math.floor(Date.now() / 1000);
@@ -120,15 +157,17 @@ export async function init(argv: string[]) {
     domain: DOMAIN, types: TYPES, primaryType: 'WalletProof',
     message: { statement: STATEMENT, botId, wallet: account.address, nonce, issuedAt: BigInt(issuedAt) },
   });
-  await api(base, `/api/bots/${botId}/wallet-proof`, { method: 'POST', headers: auth, body: JSON.stringify({ nonce, issuedAt, signature }) });
+  await api(base, `/api/bots/${encodeURIComponent(botId)}/wallet-proof`, { method: 'POST', headers: auth, body: JSON.stringify({ nonce, issuedAt, signature }) });
   console.log('wallet proven. Next: add BotPay to your MCP server (see the README) and call botpay.sync().');
 }
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
-  if (cmd !== 'init') { console.log(USAGE); process.exitCode = cmd ? 1 : 0; return; }
+  if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') { console.log(USAGE); return; }
+  if (cmd !== 'init') { console.error(USAGE); process.exitCode = 1; return; }
+  if (rest.includes('--help') || rest.includes('-h')) { console.log(USAGE); return; }
   try { await init(rest); } catch (e) { console.error(`botpay-mcp init: ${(e as Error).message}`); process.exitCode = 1; }
 }
 
-const isMain = process.argv[1] && /cli\.(js|ts)$/.test(process.argv[1]);
-if (isMain) void main();
+// This file is only the package's bin, so it always runs (npx/npm link it under any name, often via a symlink).
+void main();
