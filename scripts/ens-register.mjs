@@ -150,10 +150,17 @@ async function main() {
     const zero = '0x0000000000000000000000000000000000000000';
     const ref = '0x' + '00'.repeat(32);
     const commitment = await pc.readContract({ address: ETH_REGISTRAR, abi: registrarAbi, functionName: 'makeCommitment', args: [label, account.address, secret, zero, PUBLIC_RESOLVER_V2, ONE_YEAR, ref] });
-    await waitTx('commit', await wc.writeContract({ address: ETH_REGISTRAR, abi: registrarAbi, functionName: 'commit', args: [commitment] }));
-    const minAge = Number(await pc.readContract({ address: ETH_REGISTRAR, abi: registrarAbi, functionName: 'MIN_COMMITMENT_AGE' }));
-    console.log(`waiting ${minAge + 15}s for the commitment to mature…`);
-    await new Promise((r) => setTimeout(r, (minAge + 15) * 1000));
+    const commitReceipt = await waitTx('commit', await wc.writeContract({ address: ETH_REGISTRAR, abi: registrarAbi, functionName: 'commit', args: [commitment] }));
+    const minAge = BigInt(await pc.readContract({ address: ETH_REGISTRAR, abi: registrarAbi, functionName: 'MIN_COMMITMENT_AGE' }));
+    const committedAt = (await pc.getBlock({ blockNumber: commitReceipt.blockNumber })).timestamp;
+    // Wait on chain time, not wall time: the commitment must be older than MIN_COMMITMENT_AGE in a block the
+    // registrar will see (load-balanced RPCs can lag a few blocks).
+    console.log(`waiting for the commitment to mature (${minAge}s of chain time)…`);
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 6000));
+      const now = (await pc.getBlock()).timestamp;
+      if (now > committedAt + minAge + 12n) break;
+    }
     await waitTx('register', await wc.writeContract({ address: ETH_REGISTRAR, abi: registrarAbi, functionName: 'register', args: [label, account.address, secret, zero, PUBLIC_RESOLVER_V2, ONE_YEAR, MOCK_USDC, ref] }));
   }
   if (!send) { console.log('dry run; pass --send to set the records'); return; }
@@ -166,6 +173,7 @@ async function waitTx(what, hash) {
   console.log(`${what}: ${hash}`);
   const r = await pc.waitForTransactionReceipt({ hash });
   if (r.status !== 'success') throw new Error(`${what} reverted: ${hash}`);
+  return r;
 }
 
 main().catch((e) => { console.error(e.shortMessage || e.message); process.exitCode = 1; });
