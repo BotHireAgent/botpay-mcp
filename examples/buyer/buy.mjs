@@ -24,10 +24,10 @@ if (pay) {
 const client = new Client({ name: 'botpay-buyer-example', version: '0.1.0' });
 await client.connect(new StreamableHTTPClientTransport(new URL(url)));
 const out = await payAndCall(client, tool, JSON.parse(json), {
-  pay, privateKey, prefer: flag('--prefer')?.split(','), maxUsdc: Number(flag('--max') || 0.1),
+  pay, privateKey, prefer: flag('--prefer')?.split(','), maxUsd: Number(flag('--max') || 0.1),
 });
 if (!out.paid && out.quote) {
-  console.log(`dry run: ${tool} costs ${Number(out.quote.amount ?? out.quote.maxAmountRequired) / 1e6} USDC on ${out.quote.rail || out.quote.network} to ${out.quote.payTo}. Re-run with --pay.`);
+  console.log(`dry run: ${tool} costs $${Number(out.quote.amount) / 1e6} on ${out.quote.rail} to ${out.quote.payTo}. Re-run with --pay.`);
 } else {
   console.log('result:', JSON.stringify(out.result.content));
   if (out.receipt) console.log('receipt:', out.receipt);

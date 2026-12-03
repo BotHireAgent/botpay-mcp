@@ -23,7 +23,7 @@ const ACCEPTS = [
 const OK = { ok: true, tx_hash: '0x' + 'ab'.repeat(32), network: 'eip155:42220', payer: '0x2222222222222222222222222222222222222222', pay_to: SELLER, asset: ACCEPTS[0].asset, amount: '50000', settled_at: '2026-12-04T00:00:00Z' };
 
 type Reply = { status: number; body: any };
-function mockBotHire(settleReplies: Reply[]) {
+function mockBotHire(settleReplies: Reply[] | ((body: any) => Reply)) {
   const settleBodies: any[] = [];
   const fetchMock = vi.fn(async (url: string, init?: any) => {
     const u = new URL(url);
@@ -32,6 +32,8 @@ function mockBotHire(settleReplies: Reply[]) {
     if (u.pathname === '/api/pay/tools') return json({ status: 200, body: { ok: true, tools: [] } });
     if (u.pathname === '/api/pay/settle') {
       settleBodies.push(JSON.parse(init.body));
+      const body = JSON.parse(init.body);
+      if (typeof settleReplies === 'function') return json(settleReplies(body));
       return json(settleReplies.shift() ?? { status: 500, body: { ok: false } });
     }
     return json({ status: 404, body: {} });
@@ -39,7 +41,7 @@ function mockBotHire(settleReplies: Reply[]) {
   return { fetchMock, settleBodies };
 }
 
-async function setup(settleReplies: Reply[]) {
+async function setup(settleReplies: Reply[] | ((body: any) => Reply)) {
   const { fetchMock, settleBodies } = mockBotHire(settleReplies);
   const handler = vi.fn(async ({ text }: { text: string }) => ({ content: [{ type: 'text', text: `translated: ${text}` }] }));
   const server = new McpServer({ name: 'seller', version: '1.0.0' });
@@ -53,7 +55,7 @@ async function setup(settleReplies: Reply[]) {
   return { client, handler, fetchMock, settleBodies };
 }
 
-const payment = { x402Version: 2, payload: { signature: '0xsig', authorization: { from: OK.payer, to: SELLER, value: '50000', validAfter: '0', validBefore: '9999999999', nonce: '0x' + '01'.repeat(32) } } };
+const payment = { x402Version: 2, payload: { signature: '0x' + 'cd'.repeat(65), authorization: { from: OK.payer, to: SELLER, value: '50000', validAfter: '0', validBefore: '9999999999', nonce: '0x' + '01'.repeat(32) } } };
 
 describe('seller wrapper', () => {
   it('unpaid call returns the x402 MCP payment-required result and does not run the tool', async () => {
@@ -72,7 +74,7 @@ describe('seller wrapper', () => {
     const { client } = await setup([]);
     const { tools } = await client.listTools();
     const t: any = tools.find((x) => x.name === 'translate');
-    expect(t._meta['botpay/price']).toEqual({ usdc: '0.05', accept: ['celo:USDC', 'base:USDC'] });
+    expect(t._meta['botpay/price']).toEqual({ usd: '0.05', accept: ['celo:USDC', 'base:USDC'] });
     expect(t._meta['agents-x402/paymentRequired']).toBe(true);
     expect(t._meta['agents-x402/priceUSD']).toBe(0.05);
   });
@@ -122,12 +124,70 @@ describe('seller wrapper', () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
-  it('treats replayed:true (our lost 200) as success and runs the tool', async () => {
+  it('a replayed settlement with no stored result never runs the tool again', async () => {
     const { client, handler } = await setup([{ status: 200, body: { ...OK, replayed: true } }]);
+    const r: any = await client.callTool({ name: 'translate', arguments: { text: 'hi' }, _meta: { 'x402/payment': payment } } as any);
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toMatch(/already used/);
+    expect(handler).not.toHaveBeenCalled();
+    expect(r._meta['x402/payment-response'].replayed).toBe(true);
+  });
+
+  it('the same payment for the same call returns the stored result, the tool runs once', async () => {
+    const { client, handler, settleBodies } = await setup([{ status: 200, body: OK }, { status: 200, body: { ...OK, replayed: true } }]);
+    const a: any = await client.callTool({ name: 'translate', arguments: { text: 'hi' }, _meta: { 'x402/payment': payment } } as any);
+    const b: any = await client.callTool({ name: 'translate', arguments: { text: 'hi' }, _meta: { 'x402/payment': payment } } as any);
+    expect(b.content[0].text).toBe(a.content[0].text);
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(settleBodies).toHaveLength(1);
+  });
+
+  it('concurrent calls with the same payment run the tool once', async () => {
+    const { client, handler } = await setup([{ status: 200, body: OK }, { status: 200, body: { ...OK, replayed: true } }]);
+    const call = () => client.callTool({ name: 'translate', arguments: { text: 'hi' }, _meta: { 'x402/payment': payment } } as any);
+    const [a, b]: any[] = await Promise.all([call(), call()]);
+    expect(a.isError).toBeFalsy();
+    expect(b.isError).toBeFalsy();
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('a client that re-signs while the first payment is confirming gets the first payment re-settled', async () => {
+    const sc = { status: 402, body: { ok: false, error: 'confirming', code: 'still_confirming', retry_after_seconds: 1 } };
+    let firstDone = false;
+    const { client, handler, settleBodies } = await setup(() => (firstDone ? { status: 200, body: OK } : sc));
+    const first: any = await client.callTool({ name: 'translate', arguments: { text: 'hi' }, _meta: { 'x402/payment': payment } } as any);
+    expect(first.structuredContent.code).toBe('still_confirming');
+    expect(first.structuredContent.error).not.toMatch(/same payment/);
+    firstDone = true;
+    const second = { ...payment, payload: { ...payment.payload, authorization: { ...payment.payload.authorization, nonce: '0x' + '02'.repeat(32) } } };
+    const r: any = await client.callTool({ name: 'translate', arguments: { text: 'hi' }, _meta: { 'x402/payment': second } } as any);
+    expect(r.isError).toBeFalsy();
+    expect(settleBodies[settleBodies.length - 1].payment).toEqual(payment);
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries a rate-limited settlement', async () => {
+    const { client, handler } = await setup([{ status: 429, body: { error: 'Too Many Requests' } }, { status: 200, body: OK }]);
     const r: any = await client.callTool({ name: 'translate', arguments: { text: 'hi' }, _meta: { 'x402/payment': payment } } as any);
     expect(r.isError).toBeFalsy();
     expect(handler).toHaveBeenCalledTimes(1);
-    expect(r._meta['x402/payment-response'].replayed).toBe(true);
+  });
+
+  it('emits spec-only accepts, an ASCII description and a human-readable line', async () => {
+    const { client } = await setup([]);
+    const r: any = await client.callTool({ name: 'translate', arguments: { text: 'hi' } });
+    expect(Object.keys(r.structuredContent.accepts[0]).sort()).toEqual(['amount', 'asset', 'extra', 'maxTimeoutSeconds', 'network', 'payTo', 'scheme']);
+    expect(r.structuredContent.resource.description).toMatch(/^[\x20-\x7e]*$/);
+    expect(JSON.parse(r.content[0].text).x402Version).toBe(2);
+    expect(r.content[1].text).toMatch(/costs \$0.05/);
+  });
+
+  it('ignores a _payment argument that is not a payment', async () => {
+    const { client, handler, settleBodies } = await setup([]);
+    const r: any = await client.callTool({ name: 'translate', arguments: { text: 'hi', _payment: 'please charge me' } });
+    expect(r.structuredContent.error).toBe('payment required');
+    expect(settleBodies).toHaveLength(0);
+    expect(handler).not.toHaveBeenCalled();
   });
 
   it('accepts a base64 payment in _meta and in the _payment argument (stripped before the handler)', async () => {
@@ -149,6 +209,33 @@ describe('seller wrapper', () => {
   });
 });
 
+describe('configuration', () => {
+  it('validate refuses before any money moves', async () => {
+    const { fetchMock } = mockBotHire([]);
+    const server = new McpServer({ name: 's', version: '1' });
+    const handler = vi.fn();
+    new BotPay({ apiKey: 'bh_x', endpoint: 'https://s.example/mcp', fetch: fetchMock as any })
+      .paidTool(server, 't', { description: 'd', inputSchema: z.object({ n: z.number() }), price: 0.05, validate: ({ n }: any) => (n > 5 ? 'n too big' : undefined) }, handler);
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await server.connect(a);
+    const client = new Client({ name: 'c', version: '1' });
+    await client.connect(b);
+    const r: any = await client.callTool({ name: 't', arguments: { n: 9 }, _meta: { 'x402/payment': payment } } as any);
+    expect(r.content[0].text).toMatch(/not charged.*n too big/);
+    expect(fetchMock.mock.calls.some((c: any[]) => String(c[0]).includes('/settle'))).toBe(false);
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it('rejects prices outside 0.01-10 and non-https BotHire URLs', () => {
+    const server = new McpServer({ name: 's', version: '1' });
+    const bp = new BotPay({ apiKey: 'bh_x', endpoint: 'https://s.example/mcp' });
+    expect(() => bp.paidTool(server, 'a', { description: 'd', price: 0.001 }, async () => ({ content: [] }))).toThrow(/between/);
+    expect(() => bp.paidTool(server, 'b', { description: 'd', price: 11 }, async () => ({ content: [] }))).toThrow(/between/);
+    expect(() => new BotPay({ apiKey: 'bh_x', endpoint: 'https://s.example/mcp', baseUrl: 'http://evil.example' })).toThrow(/https/);
+    expect(() => new BotPay({ apiKey: 'bh_x', endpoint: 'https://s.example/mcp', baseUrl: 'http://127.0.0.1:9999' })).not.toThrow();
+  });
+});
+
 describe('call_id', () => {
   it('is the sha256 of canonical {tool, arguments} without _payment', () => {
     expect(canonicalJson({ b: 1, a: { d: 2, c: 3 } })).toBe('{"a":{"c":3,"d":2},"b":1}');
@@ -163,6 +250,7 @@ describe('buyer helper', () => {
     const r = await payAndCall(client, 'translate', { text: 'hi' }, { prefer: ['base:USDC'] });
     expect(r.paid).toBe(false);
     expect(r.quote?.rail).toBe('base:USDC');
+    expect(r.quote?.network).toBe('eip155:8453');
     expect(settleBodies).toHaveLength(0);
   });
 
@@ -174,7 +262,8 @@ describe('buyer helper', () => {
     expect(r.result.content[0].text).toBe('translated: hi');
     expect(r.receipt?.transaction).toBe(OK.tx_hash);
     const p = settleBodies[0].payment;
-    expect(p.accepted.rail).toBe('celo:USDC');
+    expect(p.accepted.network).toBe('eip155:42220');
+    expect(p.accepted.asset).toBe(ACCEPTS[0].asset);
     const a = p.payload.authorization;
     expect(a.to).toBe(SELLER);
     expect(a.value).toBe('50000');
@@ -193,7 +282,45 @@ describe('buyer helper', () => {
 
   it('refuses to pay above maxUsdc', async () => {
     const { client } = await setup([]);
-    await expect(payAndCall(client, 'translate', { text: 'hi' }, { maxUsdc: 0.01, pay: true, privateKey: generatePrivateKey() })).rejects.toThrow(/maxUsdc/);
+    await expect(payAndCall(client, 'translate', { text: 'hi' }, { maxUsd: 0.01, pay: true, privateKey: generatePrivateKey() })).rejects.toThrow(/maxUsd/);
+    await expect(payAndCall(client, 'translate', { text: 'hi' }, { maxUsd: Number('abc'), pay: true, privateKey: generatePrivateKey() })).rejects.toThrow(/positive/);
+  });
+
+  it('never signs for a token or domain outside the BotHire rails', async () => {
+    const pr = (accepts: any[]) => ({ isError: true, structuredContent: { x402Version: 2, error: 'payment required', resource: { url: 'mcp://tool/x' }, accepts } });
+    const fake: any = { callTool: vi.fn(async () => pr([{ scheme: 'exact', network: 'eip155:8453', amount: '1000', asset: '0x0000000000000000000000000000000000000001', payTo: SELLER, maxTimeoutSeconds: 600, extra: { name: 'USD Coin', version: '2' } }])) };
+    await expect(payAndCall(fake, 'x', {}, { pay: true, privateKey: generatePrivateKey() })).rejects.toThrow(/no payment option/);
+    const wrongDomain: any = { callTool: vi.fn(async () => pr([{ scheme: 'exact', network: 'eip155:8453', amount: '1000', asset: ACCEPTS[1].asset, payTo: SELLER, maxTimeoutSeconds: 600, extra: { name: 'Evil', version: '9' } }])) };
+    await expect(payAndCall(wrongDomain, 'x', {}, { pay: true, privateKey: generatePrivateKey() })).rejects.toThrow(/no payment option/);
+  });
+
+  it('retries a transport error with the same signed payment and exposes it on failure', async () => {
+    const accepts = [{ scheme: 'exact', network: 'eip155:42220', amount: '50000', asset: ACCEPTS[0].asset, payTo: SELLER, maxTimeoutSeconds: 600, extra: { name: 'USDC', version: '2' } }];
+    const sent: any[] = [];
+    let n = 0;
+    const fake: any = { callTool: vi.fn(async (req: any) => {
+      if (!req._meta) return { isError: true, structuredContent: { x402Version: 2, error: 'payment required', resource: { url: 'mcp://tool/x' }, accepts } };
+      sent.push(req._meta['x402/payment']);
+      if (n++ === 0) throw new Error('socket hang up');
+      return { content: [{ type: 'text', text: 'ok' }], _meta: { 'x402/payment-response': { success: true, network: 'eip155:42220', payer: '0x' } } };
+    }) };
+    const r = await payAndCall(fake, 'x', {}, { pay: true, privateKey: generatePrivateKey(), retryDelayMs: 1 });
+    expect(r.paid).toBe(true);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toBe(sent[0]);
+
+    const dead: any = { callTool: vi.fn(async (req: any) => {
+      if (!req._meta) return { isError: true, structuredContent: { x402Version: 2, error: 'payment required', resource: { url: 'mcp://tool/x' }, accepts } };
+      throw new Error('down');
+    }) };
+    const err: any = await payAndCall(dead, 'x', {}, { pay: true, privateKey: generatePrivateKey(), retryDelayMs: 1, confirmRetries: 1 }).catch((e) => e);
+    expect(err.name).toBe('BotPayError');
+    expect(err.payment.payload.authorization.nonce).toMatch(/^0x[0-9a-f]{64}$/);
+    // Reusing it does not sign again.
+    const ok: any = { callTool: vi.fn(async () => ({ content: [{ type: 'text', text: 'ok' }] })) };
+    const r2 = await payAndCall(ok, 'x', {}, { payment: err.payment });
+    expect(r2.payment).toBe(err.payment);
+    expect(ok.callTool).toHaveBeenCalledTimes(1);
   });
 
   it('readPaymentRequired ignores normal errors', () => {
