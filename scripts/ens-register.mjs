@@ -3,16 +3,19 @@
 //   - ENSIP-31 `payment-preference` data record (ERC-7930 interoperable addresses of the accepted stablecoins)
 //   - ENSIP-11 per-chain `addr` records = the payee, so a buyer can check the server's payTo against the name
 //   - `description` and `url` text records
+// ENSv2 names keep their records in a resolver the owner controls. The script deploys a PermissionedResolver
+// (through the ENS VerifiableFactory) owned by the name's owner, unless --resolver points at one you already have.
 // Dry run by default (prints what it would do). --send broadcasts. The key is read from a file and never printed.
 //
 // usage:
 //   OWNER_KEY_FILE=/path/outside/repo/wallet.json \
 //   node scripts/ens-register.mjs <label> --endpoint <https://…/mcp> --payee <0x…> \
-//     [--web <https://…>] [--rails celo:USDC,celo:USDT,base:USDC] [--description "…"] [--send]
+//     [--web <https://…>] [--rails celo:USDC,celo:USDT,base:USDC] [--description "…"] [--resolver 0x…] [--send]
 import fs from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import {
   createPublicClient, createWalletClient, http, parseAbi, namehash, encodeFunctionData, getAddress, isAddress, toHex,
+  stringToBytes, parseEventLogs, keccak256,
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { sepolia } from 'viem/chains';
@@ -20,7 +23,13 @@ import { sepolia } from 'viem/chains';
 const RPC = process.env.SEPOLIA_RPC_URL || 'https://ethereum-sepolia-rpc.publicnode.com';
 // ENSv2 on Sepolia (docs.ens.domains/learn/deployments)
 const ETH_REGISTRAR = '0xf633e7fc17e2bbe0d0965d18ec1821dcb754a3d3';
-const PUBLIC_RESOLVER_V2 = '0xdc4a563d00f5c3012b699794eb9e13a561be386f';
+const ETH_REGISTRY = '0xd4ebcbbdf463c9c45784603db0ddd499bc44a8b4';
+const VERIFIABLE_FACTORY = '0xda70306c98e97ece36f997a21368e53298572991';
+const PERMISSIONED_RESOLVER_IMPL = '0x115eb53f0c60696633855f90b138178fb40b2b2c';
+const UNIVERSAL_RESOLVER = '0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe';
+// PermissionedResolverLib roles: SET_ADDRESS, SET_TEXT, SET_DATA, each with its admin role (bit << 128).
+const ROLES = (1n << 0n) | (1n << 4n) | (1n << 24n);
+const RESOLVER_ROLES = ROLES | (ROLES << 128n);
 const MOCK_USDC = '0x240b0316df57887dbbe58b586508b19e633a14aa'; // the Sepolia registrar's test payment token
 const ONE_YEAR = 31536000n;
 
@@ -53,12 +62,22 @@ const web = flag('--web');
 const description = flag('--description') || 'A paid MCP agent. Call its tools and pay per call in stablecoins (BotPay for MCP).';
 const rails = (flag('--rails') || 'celo:USDC,celo:USDT,base:USDC').split(',');
 const send = argv.includes('--send');
+const resolverFlag = flag('--resolver');
 
 const usage = 'usage: OWNER_KEY_FILE=… node scripts/ens-register.mjs <label> --endpoint https://…/mcp --payee 0x… [--web https://…] [--rails …] [--send]';
 if (!label || !/^[a-z0-9-]{3,63}$/.test(label)) throw new Error(usage);
 if (!endpoint || !/^https:\/\/[^\s]+$/.test(endpoint)) throw new Error('--endpoint must be an https URL\n' + usage);
 if (!payee || !isAddress(payee)) throw new Error('--payee must be an address\n' + usage);
 for (const r of rails) if (!RAILS[r]) throw new Error(`unknown rail ${r}`);
+if (resolverFlag && !isAddress(resolverFlag)) throw new Error('--resolver must be an address');
+
+/** DNS wire-format name (RFC 1035), as ENSv2 resolvers take it. */
+function dnsEncode(n) {
+  const out = [];
+  for (const part of n.split('.')) { const b = stringToBytes(part); if (b.length > 63) throw new Error('label too long'); out.push(b.length, ...b); }
+  out.push(0);
+  return toHex(Uint8Array.from(out));
+}
 
 function loadAccount() {
   const file = process.env.OWNER_KEY_FILE;
@@ -85,13 +104,24 @@ const erc20 = parseAbi([
   'function mint(address,uint256)',
 ]);
 const resolverAbi = parseAbi([
-  'function setText(bytes32 node, string key, string value)',
-  'function setData(bytes32 node, string key, bytes value)',
-  'function setAddr(bytes32 node, uint256 coinType, bytes addressBytes)',
-  'function setAddr(bytes32 node, address a)',
-  'function multicall(bytes[] data) returns (bytes[])',
-  'function text(bytes32 node, string key) view returns (string)',
+  'function setText(bytes name, string key, string value)',
+  'function setData(bytes name, string key, bytes value)',
+  'function setAddress(bytes name, uint256 coinType, bytes addressBytes)',
+  'function multicall(bytes[] calls) returns (bytes[])',
+  'function hasRootRoles(uint256 roleBitmap, address account) view returns (bool)',
+  'function initialize((address account, uint256 roleBitmap)[] grants, bytes[] calls)',
 ]);
+const factoryAbi = parseAbi([
+  'function deployProxy(address implementation, uint256 salt, bytes data) returns (address)',
+  'event ProxyDeployed(address indexed sender, address indexed proxyAddress, uint256 salt, address implementation)',
+]);
+const registryAbi = parseAbi([
+  'function getResolver(string label) view returns (address)',
+  'function getState(uint256 anyId) view returns ((uint8 status, uint64 expiry, address latestOwner, uint256 tokenId, uint256 resource))',
+  'function setResolver(uint256 anyId, address resolver)',
+]);
+const textReadAbi = parseAbi(['function text(bytes32 node, string key) view returns (string)']);
+const universalAbi = parseAbi(['function resolve(bytes name, bytes data) view returns (bytes, address)']);
 
 const name = `${label}.eth`;
 const node = namehash(name);
@@ -125,21 +155,42 @@ async function main() {
   for (const [kind, key, value] of records) console.log(`  ${kind} ${key} = ${kind === 'data' ? value : JSON.stringify(value).slice(0, 120)}`);
 
   const available = await pc.readContract({ address: ETH_REGISTRAR, abi: registrarAbi, functionName: 'isAvailable', args: [label] });
+  const dns = dnsEncode(name);
   const calls = [
     ...records.map(([kind, key, value]) => kind === 'text'
-      ? encodeFunctionData({ abi: resolverAbi, functionName: 'setText', args: [node, key, value] })
-      : encodeFunctionData({ abi: resolverAbi, functionName: 'setData', args: [node, key, value] })),
-    encodeFunctionData({ abi: resolverAbi, functionName: 'setAddr', args: [node, getAddress(payee)] }),
-    ...chains.map((c) => encodeFunctionData({ abi: resolverAbi, functionName: 'setAddr', args: [node, coinType(c), getAddress(payee)] })),
+      ? encodeFunctionData({ abi: resolverAbi, functionName: 'setText', args: [dns, key, value] })
+      : encodeFunctionData({ abi: resolverAbi, functionName: 'setData', args: [dns, key, value] })),
+    ...[1, ...chains].map((c) => encodeFunctionData({ abi: resolverAbi, functionName: 'setAddress', args: [dns, coinType(c), getAddress(payee)] })),
   ];
+  if (!send) {
+    if (!available) console.log(`${name} is already registered; dry run; pass --send to point it at a resolver you control and set the records`);
+    else console.log('dry run; pass --send to register and set the records');
+    return;
+  }
+
+  // The resolver: one you already own (--resolver), or a fresh PermissionedResolver granted to the owner.
+  let resolver = resolverFlag && getAddress(resolverFlag);
+  if (resolver) {
+    const ok = await pc.readContract({ address: resolver, abi: resolverAbi, functionName: 'hasRootRoles', args: [ROLES, account.address] });
+    if (!ok) throw new Error(`${account.address} cannot set records on ${resolver}`);
+  } else {
+    const init = encodeFunctionData({ abi: resolverAbi, functionName: 'initialize', args: [[{ account: account.address, roleBitmap: RESOLVER_ROLES }], []] });
+    const r = await waitTx('deploy resolver', await wc.writeContract({ address: VERIFIABLE_FACTORY, abi: factoryAbi, functionName: 'deployProxy', args: [PERMISSIONED_RESOLVER_IMPL, BigInt(toHex(randomBytes(16))), init] }));
+    const ev = parseEventLogs({ abi: factoryAbi, logs: r.logs, eventName: 'ProxyDeployed' })[0];
+    if (!ev) throw new Error('resolver deployed but no ProxyDeployed event');
+    resolver = getAddress(ev.args.proxyAddress);
+    console.log(`resolver ${resolver} (reuse it next time with --resolver ${resolver})`);
+  }
 
   if (!available) {
-    console.log(`${name} is not available (already registered). Records only.`);
+    const state = await pc.readContract({ address: ETH_REGISTRY, abi: registryAbi, functionName: 'getState', args: [BigInt(labelhashOf(label))] });
+    if (getAddress(state.latestOwner) !== account.address) throw new Error(`${name} is owned by ${state.latestOwner}, not ${account.address}`);
+    const current = await pc.readContract({ address: ETH_REGISTRY, abi: registryAbi, functionName: 'getResolver', args: [label] });
+    if (getAddress(current) !== resolver) await waitTx('set resolver', await wc.writeContract({ address: ETH_REGISTRY, abi: registryAbi, functionName: 'setResolver', args: [state.tokenId, resolver] }));
   } else {
     const [base, premium] = await pc.readContract({ address: ETH_REGISTRAR, abi: registrarAbi, functionName: 'getRegisterPrice', args: [label, ONE_YEAR, MOCK_USDC] });
     const price = base + premium;
     console.log(`register price ${price} (test token units) for 1 year`);
-    if (!send) { console.log('dry run; pass --send to register and set the records'); return; }
 
     const bal = await pc.readContract({ address: MOCK_USDC, abi: erc20, functionName: 'balanceOf', args: [account.address] });
     if (bal < price) await waitTx('mint test token', await wc.writeContract({ address: MOCK_USDC, abi: erc20, functionName: 'mint', args: [account.address, price - bal + 1_000_000n] }));
@@ -149,7 +200,7 @@ async function main() {
     const secret = toHex(randomBytes(32));
     const zero = '0x0000000000000000000000000000000000000000';
     const ref = '0x' + '00'.repeat(32);
-    const commitment = await pc.readContract({ address: ETH_REGISTRAR, abi: registrarAbi, functionName: 'makeCommitment', args: [label, account.address, secret, zero, PUBLIC_RESOLVER_V2, ONE_YEAR, ref] });
+    const commitment = await pc.readContract({ address: ETH_REGISTRAR, abi: registrarAbi, functionName: 'makeCommitment', args: [label, account.address, secret, zero, resolver, ONE_YEAR, ref] });
     const commitReceipt = await waitTx('commit', await wc.writeContract({ address: ETH_REGISTRAR, abi: registrarAbi, functionName: 'commit', args: [commitment] }));
     const minAge = BigInt(await pc.readContract({ address: ETH_REGISTRAR, abi: registrarAbi, functionName: 'MIN_COMMITMENT_AGE' }));
     const committedAt = (await pc.getBlock({ blockNumber: commitReceipt.blockNumber })).timestamp;
@@ -161,13 +212,16 @@ async function main() {
       const now = (await pc.getBlock()).timestamp;
       if (now > committedAt + minAge + 12n) break;
     }
-    await waitTx('register', await wc.writeContract({ address: ETH_REGISTRAR, abi: registrarAbi, functionName: 'register', args: [label, account.address, secret, zero, PUBLIC_RESOLVER_V2, ONE_YEAR, MOCK_USDC, ref] }));
+    await waitTx('register', await wc.writeContract({ address: ETH_REGISTRAR, abi: registrarAbi, functionName: 'register', args: [label, account.address, secret, zero, resolver, ONE_YEAR, MOCK_USDC, ref] }));
   }
-  if (!send) { console.log('dry run; pass --send to set the records'); return; }
-  await waitTx('set records', await wc.writeContract({ address: PUBLIC_RESOLVER_V2, abi: resolverAbi, functionName: 'multicall', args: [calls] }));
-  const check = await pc.readContract({ address: PUBLIC_RESOLVER_V2, abi: resolverAbi, functionName: 'text', args: [node, 'agent-endpoint[mcp]'] });
-  console.log(`resolver now says agent-endpoint[mcp] = ${check}`);
+  await waitTx('set records', await wc.writeContract({ address: resolver, abi: resolverAbi, functionName: 'multicall', args: [calls] }));
+  // Read back the way any client would: through the Universal Resolver.
+  const [raw] = await pc.readContract({ address: UNIVERSAL_RESOLVER, abi: universalAbi, functionName: 'resolve', args: [dns, encodeFunctionData({ abi: textReadAbi, functionName: 'text', args: [node, 'agent-endpoint[mcp]'] })] });
+  const { decodeFunctionResult } = await import('viem');
+  console.log(`${name} agent-endpoint[mcp] = ${decodeFunctionResult({ abi: textReadAbi, functionName: 'text', data: raw })}`);
 }
+
+function labelhashOf(l) { return keccak256(stringToBytes(l)); }
 
 async function waitTx(what, hash) {
   console.log(`${what}: ${hash}`);
