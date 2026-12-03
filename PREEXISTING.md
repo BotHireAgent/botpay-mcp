@@ -13,6 +13,17 @@ file in it was written during the hackathon. Its first commit is after kickoff.
   - `POST /api/pay/settle` verifies a buyer's signed payment and settles it into the seller's proven wallet.
   - `GET /api/pay/requirements` returns ready-made payment options for a listed tool.
   - `POST/GET/DELETE /api/pay/tools` lists paid tools on the marketplace.
+
+  The BotHire commits these rely on, all before kickoff (times in UTC):
+
+  | Commit | Time | What |
+  |---|---|---|
+  | `4033fc4` | 2026-12-03 02:56 | BotPay for MCP platform side (off by default): third-party settle, paid-tool listings, requirements |
+  | `efd24a8` | 2026-12-01 13:15 | Celo payment relays tagged with the ERC-8021 attribution code |
+  | `d4bca3f` | 2026-12-01 12:24 | Celo stablecoin payments (the `celo:USDC` / `celo:USDT` rails) |
+  | `82c7224` | 2026-11-27 11:24 | HTTP pay-per-call endpoint and x402 v2 payment headers |
+
+  Any change to these BotHire server endpoints made during the event will be listed here by commit hash. None so far.
 - **The BotPay buyer SDK** (`bothire-botpay`) for paying marketplace hires.
 
 ## What was built during the hackathon (this repository)
@@ -22,8 +33,11 @@ file in it was written during the hackathon. Its first commit is after kickoff.
 - `packages/botpay-mcp/src/index.ts`: `BotPay.paidTool` and `BotPay.sync`, which wrap an `McpServer` tool so it
   charges per call, settles before running, retries confirming payments and attaches the receipt.
 - `packages/botpay-mcp/src/buyer.ts`: `payAndCall`, which reads the payment request, signs one EIP-3009
-  authorization and calls again.
-- `packages/botpay-mcp/test/*`: tests over a real MCP client and server pair.
+  authorization (only for the known rails) and calls again, reusing the same payment on retries.
+- `packages/botpay-mcp/src/testing.ts`: a local mock of the BotHire endpoints (`botpay-mcp/testing`).
+- `packages/botpay-mcp/src/cli.ts`: `npx botpay-mcp init` (register, save the api key, prove the wallet).
+- `packages/botpay-mcp/test/*`: tests over a real MCP client and server pair, plus an interop test that pays the
+  example server with the official `@x402/mcp` client.
 - `examples/paid-translator`, `examples/buyer`, `README.md`.
 
 ## AI assistance
