@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+.env.*
+*.pem
+*key*.json
+*wallet*.json
+.kickoff-start

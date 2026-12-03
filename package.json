@@ -1,0 +1,9 @@
+{
+  "name": "botpay-mcp-monorepo",
+  "private": true,
+  "workspaces": ["packages/*", "examples/*"],
+  "scripts": {
+    "build": "npm run build -w botpay-mcp",
+    "test": "npm test -w botpay-mcp"
+  }
+}
