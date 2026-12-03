@@ -1,0 +1,8 @@
+{
+  "name": "paid-translator-deploy",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@aws-sdk/client-kms": "3.940.0"
+  }
+}

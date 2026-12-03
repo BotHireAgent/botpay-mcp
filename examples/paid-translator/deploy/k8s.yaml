@@ -1,0 +1,74 @@
+# Hosted demo: https://www.bothire.io/botpay-demo/mcp
+# The secret `botpay-demo-env` holds only kms:v1 ciphertext plus the decrypt-only bootstrap credentials.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: botpay-demo
+  namespace: bothire
+  labels: { app: botpay-demo }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: botpay-demo }
+  template:
+    metadata:
+      labels: { app: botpay-demo }
+    spec:
+      containers:
+        - name: botpay-demo
+          image: botpay-demo:IMAGE_TAG
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8787
+          env:
+            - { name: PUBLIC_URL, value: "https://www.bothire.io/botpay-demo/mcp" }
+            - { name: MCP_PATH, value: "/botpay-demo/mcp" }
+          envFrom:
+            - secretRef: { name: botpay-demo-env }
+          resources:
+            requests: { cpu: 20m, memory: 64Mi }
+            limits: { cpu: 300m, memory: 256Mi }
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8787 }
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: botpay-demo
+  namespace: bothire
+spec:
+  selector: { app: botpay-demo }
+  ports:
+    - port: 8787
+      targetPort: 8787
+---
+# A separate Ingress for one path on the same host. No regex or rewrite (so the main site's routing is untouched)
+# and no cert-manager annotation (it reuses the existing certificate secret).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: botpay-demo
+  namespace: bothire
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "120"
+    nginx.ingress.kubernetes.io/proxy-body-size: 1m
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [www.bothire.io]
+      secretName: bothire-tls
+  rules:
+    - host: www.bothire.io
+      http:
+        paths:
+          - path: /botpay-demo
+            pathType: Prefix
+            backend:
+              service:
+                name: botpay-demo
+                port: { number: 8787 }
