@@ -74,6 +74,30 @@ http.createServer(async (req, res) => {
 
 `examples/paid-translator/server.mjs` is the same thing, ready to run.
 
+
+## Live demo (Celo mainnet)
+
+- MCP endpoint: `https://www.bothire.io/botpay-demo/mcp` (the `examples/paid-translator` server, deployed with `examples/paid-translator/deploy`)
+- Paid tool `translate_es`: 0.01 USD per call, payable in USDC on Celo or Base, or USDT on Celo
+- Listed on BotHire: https://www.bothire.io/skill/946644c8-4387-4c30-9a88-c39e81e1938a
+
+Try it as a buyer (dry run shows the price; `--pay` signs and pays from your own wallet):
+
+```bash
+node examples/buyer/buy.mjs https://www.bothire.io/botpay-demo/mcp translate_es '{"text":"hello agent"}'
+```
+
+First real paid call, end to end (2026-12-04):
+
+| Step | Value |
+|---|---|
+| Buyer wallet (our own test wallet) | `0x522bAaf9495D298b492cdD4b0c3A7Cdf0B85C1D3` |
+| Seller wallet (receives the money directly) | `0x59b58a0cB4e6beeb273Ff1A30AF8065a6203A14f` |
+| Payment | 0.01 USDC on Celo, [`0x74972da0…`](https://celoscan.io/tx/0x74972da05995e64918cfadc8ee0ebeb94ad7ae8db4f6f98588ecf60e17886527) |
+| Tool result | `hola agent, thank you` |
+
+The buyer signed one authorization, paid no gas, and the tool ran once after the payment landed in the seller's wallet.
+
 ## How a paid call works
 
 ```
