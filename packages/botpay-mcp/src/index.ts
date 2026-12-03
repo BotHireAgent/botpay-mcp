@@ -65,7 +65,9 @@ export class BotPay {
     const price = Number(cfg.price);
     if (!(price > 0)) throw new Error(`botpay-mcp: price for ${name} must be a positive USDC amount`);
     const accept = cfg.accept?.length ? cfg.accept : [...RAILS];
-    const reg: Registered = { name, cfg: { ...cfg, accept } };
+    // Servers built per request (stateless HTTP) re-register the same tool: keep its cached payment options.
+    const prev = this.tools.get(name);
+    const reg: Registered = prev && Number(prev.cfg.price) === price && String(prev.cfg.accept) === String(accept) ? prev : { name, cfg: { ...cfg, accept } };
     this.tools.set(name, reg);
     const inputSchema = { ...(cfg.inputSchema || {}), _payment: z.string().optional().describe('Signed payment (base64), for clients that cannot set _meta["x402/payment"]') };
     server.registerTool(name, {

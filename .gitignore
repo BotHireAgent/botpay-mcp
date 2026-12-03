@@ -6,3 +6,4 @@ dist/
 *key*.json
 *wallet*.json
 .kickoff-start
+.local/
