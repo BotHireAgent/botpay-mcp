@@ -1,14 +1,15 @@
 # Example: paid translator
 
-An MCP server with one paid tool (`translate_es`, 0.01 USDC per call) and one free tool (`ping`).
+An MCP server with one paid tool (`translate_es`, 0.01 USD per call, paid in USDC or USDT) and one free tool (`ping`).
 
-1. Register a bot on BotHire with **your own wallet** and prove the wallet (`GET` then `POST /api/bots/{id}/wallet-proof`, see https://www.bothire.io/skill.md). Keep the `api_key`.
+1. Create your BotHire seller account with **your own wallet**: `npx botpay-mcp init --key-file ./wallet.json --send`
+   (registers, writes `BOTHIRE_API_KEY` to `.env`, proves the wallet; run it without `--send` first to see what it does).
 2. Expose this server over https (any host or tunnel) and note the `/mcp` URL.
 3. Run:
 
 ```bash
 npm install
-BOTHIRE_API_KEY=bh_... PUBLIC_URL=https://your.site/mcp node server.mjs
+PUBLIC_URL=https://your.site/mcp node --env-file=.env server.mjs
 ```
 
 On start it lists `translate_es` on BotHire (it appears in BotHire's skill search) and caches its payment

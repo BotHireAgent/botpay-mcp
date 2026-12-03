@@ -15,7 +15,7 @@ Built at **ETHGlobal Agentic Markets** (December 2026). See [What was built at E
 
 ## Quickstart (seller)
 
-Requires Node 20+.
+Requires Node 20.3+.
 
 **1. Create your BotHire account** (once). `wallet.json` holds `{ "private_key": "0x…" }` for the wallet that
 will receive payments; it only signs a one-time wallet proof that moves no funds.
@@ -34,11 +34,17 @@ npm install botpay-mcp @modelcontextprotocol/sdk zod
 ```
 
 ```ts
+// server.ts  (run with: node --env-file=.env server.js, after compiling; or tsx --env-file=.env server.ts)
 import http from 'node:http';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import { BotPay } from 'botpay-mcp';
+
+// Your real work goes here.
+async function translate(text: string): Promise<string> {
+  return `(es) ${text}`;
+}
 
 const botpay = new BotPay({ apiKey: process.env.BOTHIRE_API_KEY!, endpoint: 'https://your.site/mcp' });
 
@@ -57,8 +63,11 @@ buildServer();        // register the tools once...
 await botpay.sync();  // ...then list them on BotHire and cache their payment options
 
 http.createServer(async (req, res) => {
+  // One server + transport per request (stateless), closed when the response ends.
+  const server = buildServer();
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-  await buildServer().connect(transport);
+  res.on('close', () => { void transport.close(); void server.close(); });
+  await server.connect(transport);
   await transport.handleRequest(req, res);
 }).listen(8787);
 ```
@@ -156,7 +165,10 @@ npm install && npm run build && npm test
   BotPay buyer SDK for marketplace hires.
 - The BotHire server endpoints this package calls: `/api/pay/settle`, `/api/pay/requirements` and
   `/api/pay/tools`. They were written, reviewed and deployed (switched off) on 2026-12-03, before kickoff (BotHire
-  commit `4033fc4`). They live in BotHire's private main repository.
+  commit `4033fc4`, plus the earlier commits listed in PREEXISTING.md). They live in BotHire's private main repository.
+
+**Changed on BotHire during the event (configuration only, no code change):** `PAY_SETTLE_ENABLED` was switched
+on in BotHire production on 2026-12-04 at about 01:00 UTC, so the endpoints above started accepting settlements.
 
 **Built during the hackathon (everything in this repository):**
 

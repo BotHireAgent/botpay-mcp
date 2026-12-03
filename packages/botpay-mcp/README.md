@@ -3,7 +3,7 @@
 Charge AI agents per MCP tool call. Prices are in USD, paid in USDC or USDT. BotHire verifies each payment and
 settles it into **your own wallet**; it pays the network fee and never holds the money.
 
-Requires Node 20+.
+Requires Node 20.3+.
 
 ## 1. Create your BotHire account
 
@@ -22,11 +22,17 @@ npm install botpay-mcp @modelcontextprotocol/sdk zod
 ```
 
 ```ts
+// server.ts  (run with: node --env-file=.env server.js, after compiling; or tsx --env-file=.env server.ts)
 import http from 'node:http';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import { BotPay } from 'botpay-mcp';
+
+// Your real work goes here.
+async function translate(text: string): Promise<string> {
+  return `(es) ${text}`;
+}
 
 const botpay = new BotPay({ apiKey: process.env.BOTHIRE_API_KEY!, endpoint: 'https://your.site/mcp' });
 
@@ -35,8 +41,9 @@ function buildServer() {
   botpay.paidTool(server, 'translate', {
     description: 'Translate text to Spanish',
     inputSchema: { text: z.string().max(500) },
-    price: '0.05', // USD per call, 0.01 to 10
+    price: '0.05', // USD per call (paid in USDC or USDT), 0.01 to 10
   }, async ({ text }) => ({ content: [{ type: 'text', text: await translate(text) }] }));
+  server.registerTool('ping', { description: 'Free tools stay as they are' }, async () => ({ content: [{ type: 'text', text: 'pong' }] }));
   return server;
 }
 
@@ -44,8 +51,11 @@ buildServer();        // register the tools once...
 await botpay.sync();  // ...then list them on BotHire and cache their payment options
 
 http.createServer(async (req, res) => {
+  // One server + transport per request (stateless), closed when the response ends.
+  const server = buildServer();
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-  await buildServer().connect(transport);
+  res.on('close', () => { void transport.close(); void server.close(); });
+  await server.connect(transport);
   await transport.handleRequest(req, res);
 }).listen(8787);
 ```
@@ -56,6 +66,15 @@ result. The result carries the receipt in `_meta["x402/payment-response"]`.
 
 Options worth knowing: `validate(args)` refuses bad arguments before any money moves, `onSettled` and `onError`
 hooks, and `resultStore` for a shared replay cache when you run several instances.
+
+Stored results are kept 10 minutes by default (`resultTtlMs`) and are bound to the MCP session when the transport
+has one. On a server without sessions (like the stateless example above), someone who copies a buyer's full signed
+payment from the chain and sends the exact same arguments within that window can read the same result; BotHire
+still re-checks the payment first, and the tool is never run twice for one payment and call. Keep the TTL short
+if results are sensitive.
+
+`viem` is a dependency for signature checks; it lists the `ws` package, which has had advisories, but botpay-mcp
+never creates a websocket transport, so that code is not loaded.
 
 ## Paying as an agent
 

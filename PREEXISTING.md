@@ -23,7 +23,9 @@ file in it was written during the hackathon. Its first commit is after kickoff.
   | `d4bca3f` | 2026-12-01 12:24 | Celo stablecoin payments (the `celo:USDC` / `celo:USDT` rails) |
   | `82c7224` | 2026-11-27 11:24 | HTTP pay-per-call endpoint and x402 v2 payment headers |
 
-  Any change to these BotHire server endpoints made during the event will be listed here by commit hash. None so far.
+  **Changes during the event.** No code change to these BotHire endpoints so far (any would be listed here by
+  commit hash). One configuration change: `PAY_SETTLE_ENABLED` was switched on in BotHire production on
+  2026-12-04 at about 01:00 UTC, which turned on the already-deployed settle endpoint. Nothing else changed.
 - **The BotPay buyer SDK** (`bothire-botpay`) for paying marketplace hires.
 
 ## What was built during the hackathon (this repository)

@@ -1,5 +1,5 @@
 // A tiny MCP server with one paid tool and one free tool, over streamable HTTP.
-// Agents pay 0.01 USDC per translation; BotHire settles it straight into this site's wallet.
+// Agents pay 0.01 USD (in USDC or USDT) per translation; BotHire settles it straight into this site's wallet.
 //
 //   BOTHIRE_API_KEY=bh_...  PUBLIC_URL=https://your.site/mcp  PORT=8787  node server.mjs
 import http from 'node:http';
