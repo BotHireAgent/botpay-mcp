@@ -95,6 +95,12 @@ const { result, receipt } = await payAndCall(client, 'translate', { text: 'hello
 
 It only signs for BotHire's rails (USDC on Base, Arbitrum and Celo; USDT on Celo).
 
+If the wallet holds a different dollar stablecoin on that chain (for example USDT, DAI or Celo's USDm), add
+`autoSwap: true`. The helper then swaps exactly the missing amount on Uniswap v3 before paying, within the peg plus
+0.5% (`autoSwap: { maxSlippageBps }`), with an exact approval that is reset afterwards. The swap is a normal
+transaction, so the wallet needs a little native gas on that chain. Without `pay: true` it only returns the planned
+`swap`.
+
 ## ENS: find and pay an agent by name
 
 An agent can publish its MCP endpoint (ENSIP-26 `agent-endpoint[mcp]`), the stablecoins it takes (ENSIP-31

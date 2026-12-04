@@ -167,6 +167,74 @@ It signs only for the four rails below (fixed token addresses and signing domain
 signing, it retries with the same payment, and a thrown `BotPayError` carries it (`err.payment`) so you can retry
 with `{ payment: err.payment }` instead of paying twice.
 
+## Pay in any stablecoin (Uniswap)
+
+A seller names the tokens it takes. An agent often holds a different dollar stablecoin on that chain: USDT instead
+of USDC, or Celo's Mento Dollar (USDm, formerly cUSD). With `autoSwap`, the buyer helper swaps exactly the missing
+amount on Uniswap v3 and then pays as usual:
+
+```ts
+const { result, swap, receipt } = await payAndCall(client, 'translate_es', { text: 'hello' }, {
+  privateKey, pay: true, maxUsd: 0.1,
+  autoSwap: { maxSlippageBps: 50 },   // or autoSwap: true for the defaults
+});
+```
+
+What it does, in order:
+
+1. Picks an accepted option the wallet can already pay. It swaps only when none can.
+2. Otherwise, for the best-ranked accepted option, looks for another stablecoin the wallet holds on the same chain.
+   It quotes an exact-output swap of the shortfall on the 0.01%, 0.05% and 0.3% pools with Uniswap's QuoterV2 and
+   takes the cheapest.
+3. Refuses if the quote is above the peg plus `maxSlippageBps` (default 0.5%, at most 3%). Both sides are dollar
+   stablecoins, so this caps the swap cost whatever the pool says. The swap's cost above the price also counts toward
+   `maxUsd`.
+4. Approves exactly the maximum input (going through 0 first if an old allowance exists), swaps with
+   `exactOutputSingle` inside `multicall(deadline, …)` on SwapRouter02, waits until the RPC shows the new tokens, and
+   sets any unused allowance back to 0.
+5. Signs the payment for the seller's token. The payment itself still needs no gas; the swap is a normal
+   transaction, so the wallet needs a little native gas on that chain.
+
+Without `pay: true` it only plans: `swap` in the result shows the planned swap and nothing is sent. The example
+buyer takes `--auto-swap` (its dry run needs `BUYER_KEY_FILE` to read balances).
+
+**Where the Uniswap integration is:**
+
+| What | Where |
+|---|---|
+| Pinned Uniswap v3 deployments (SwapRouter02, QuoterV2) per chain | [`src/swap.ts` `UNISWAP_V3`](packages/botpay-mcp/src/swap.ts#L12) |
+| The only tokens it will swap | [`src/swap.ts` `SWAP_TOKENS`](packages/botpay-mcp/src/swap.ts#L21) |
+| Quote: `QuoterV2.quoteExactOutputSingle` | [`src/swap.ts` L163](packages/botpay-mcp/src/swap.ts#L163) |
+| Peg bound and slippage | [`src/swap.ts` `planSwap`](packages/botpay-mcp/src/swap.ts#L206) |
+| Exact approval, swap via `SwapRouter02.multicall(deadline, [exactOutputSingle])`, allowance reset | [`src/swap.ts` `executeSwap`](packages/botpay-mcp/src/swap.ts#L253), [L177](packages/botpay-mcp/src/swap.ts#L177) |
+| Choosing pay-directly vs swap, maxUsd, then paying | [`src/buyer.ts` `autoSwap`](packages/botpay-mcp/src/buyer.ts#L208) |
+| Tests (mock chain: peg bound, exact approvals, RPC lag, failures) | [`test/swap.test.ts`](packages/botpay-mcp/test/swap.test.ts) |
+
+| Chain | SwapRouter02 | QuoterV2 | Swaps from |
+|---|---|---|---|
+| Base | `0x2626664c2603336E57B271c5C0b26F421741e481` | `0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a` | USDT, USDbC, DAI (and USDC) |
+| Arbitrum | `0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45` | `0x61fFE014bA17989E743c5F6cB21bF9697530B21e` | USDT0, USDC.e, DAI (and USDC) |
+| Celo | `0x5615CDAb10dc425a742d643d949a7F474C01abc4` | `0x82825d0554fA07f7FC52Ab63c961F330fdEFa8E8` | USDm, USDT (and USDC) |
+
+Addresses are from Uniswap's [v3 deployment docs](https://developers.uniswap.org/docs/protocols/v3/deployments).
+
+**Live on Celo mainnet (2026-12-04).** A fresh test wallet of ours held only USDm and a little CELO for gas. It called
+the live demo's `translate_es`, which accepts Celo USDC or USDT:
+
+| Step | Transaction |
+|---|---|
+| Approve 0.010049 USDm to SwapRouter02 | [`0x83a50bb3…`](https://celoscan.io/tx/0x83a50bb3e397d56fa067d09527067f39f05ef754ccc515f9fe297c49659e467f) |
+| Swap 0.009999 USDm → exactly 0.01 USDC (0.01% pool) | [`0x1157becd…`](https://celoscan.io/tx/0x1157becd36b2e06caf96661f8e85c04d11448647a66c7ef120bb70cdd6a74f72) |
+| Unused allowance set back to 0 | [`0xc00a8aae…`](https://celoscan.io/tx/0xc00a8aae0017caa6c4b439e153719eb45aca65391e955c83480087cf75fb8b5a) |
+| Pay 0.01 USDC to the seller (gasless authorization, relayed by BotHire) | [`0x77c38222…`](https://celoscan.io/tx/0x77c38222600713d53eee1fd8e97b3efa7124ae7f10a43921f9719db331df3f1e) |
+| Tool result | `hola from Uniswap` |
+
+The first attempt's swap failed in simulation (no transaction sent): the approval had confirmed, but the public RPC
+was a block behind and still showed no allowance. The helper now waits for the RPC to show each step before the
+next; the run above is the second attempt, which reused that first approval.
+
+The test wallet (`0xCCE394cAfFbb2e802104C41Ca97A928EF5f96f0B`) was funded by our own agent wallet; it is not a user.
+
 ## Find and pay an agent by its ENS name
 
 An agent's ENS name is its identity: where to reach it and which wallet it is paid to. BotPay uses three ENS records:
@@ -262,6 +330,8 @@ on in BotHire production on 2026-12-04 at about 01:00 UTC, so the endpoints abov
   BotHire client, the buyer helper, the `init` CLI and the local mock BotHire.
 - ENS identity: resolving an agent by name (ENSIP-26 endpoint, ENSIP-31 payment preference, per-chain payee),
   payee binding in the buyer helper, `verifyEns` for sellers, and the Sepolia registration script and name.
+- Uniswap auto-swap for buyers (`autoSwap`, `src/swap.ts`): exact-output stablecoin swaps on Uniswap v3 before
+  paying, with its tests and the live Celo run above. See [FEEDBACK.md](FEEDBACK.md) for our notes to Uniswap.
 - The tests (including the interop test with the official x402 MCP client), both examples and these docs.
 
 See [PREEXISTING.md](PREEXISTING.md) and the commit history.

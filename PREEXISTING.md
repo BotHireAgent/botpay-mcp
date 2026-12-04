@@ -37,6 +37,8 @@ file in it was written during the hackathon. Its first commit is after kickoff.
 - `packages/botpay-mcp/src/buyer.ts`: `payAndCall`, which reads the payment request, signs one EIP-3009
   authorization (only for the known rails) and calls again, reusing the same payment on retries.
 - `packages/botpay-mcp/src/testing.ts`: a local mock of the BotHire endpoints (`botpay-mcp/testing`).
+- `packages/botpay-mcp/src/swap.ts` and the `autoSwap` option in `buyer.ts`: exact-output stablecoin swaps on
+  Uniswap v3 (QuoterV2, SwapRouter02) before paying, plus `test/swap.test.ts` and `FEEDBACK.md`.
 - `packages/botpay-mcp/src/cli.ts`: `npx botpay-mcp init` (register, save the api key, prove the wallet).
 - `packages/botpay-mcp/test/*`: tests over a real MCP client and server pair, plus an interop test that pays the
   example server with the official `@x402/mcp` client.
