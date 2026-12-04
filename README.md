@@ -21,6 +21,9 @@ Requires Node 20.3+.
 npm install botpay-mcp
 ```
 
+The package is ESM only, and the examples use top-level `await`: your project must be an ES module
+(`npm pkg set type=module`, or name your files `.mts`).
+
 **1. Create your BotHire account** (once). `wallet.json` holds `{ "private_key": "0x…" }` for the wallet that
 will receive payments; it only signs a one-time wallet proof that moves no funds.
 
@@ -126,8 +129,10 @@ agent                         your MCP server (botpay-mcp)              BotHire 
   it in `_meta["x402/payment"]`.
 - **Settlement.** BotHire checks the signature, the amount, the price you listed and your wallet, then relays it.
   The tool runs only after the money has moved, and once per (payment, call): a replay of the same payment for
-  the same call returns the stored result instead of running the tool again, and a payment can't be reused for a
-  different call.
+  the same call within the result lifetime (10 minutes by default, `resultTtlMs`) returns the stored result
+  instead of running the tool again, and a payment can't be reused for a different call. A replay is never
+  charged twice; after the stored result expires it may run the tool again, so use a shared `resultStore` with a
+  longer lifetime if that matters.
 - **Receipt.** The result carries `_meta["x402/payment-response"] = { success, transaction, network, payer }`.
 - **Refusing bad input for free.** A `validate(args)` hook runs before settlement, so a buyer is never charged for
   arguments the tool would reject.

@@ -9,6 +9,9 @@ Requires Node 20.3+.
 npm install botpay-mcp
 ```
 
+The package is ESM only, and the examples use top-level `await`: your project must be an ES module
+(`npm pkg set type=module`, or name your files `.mts`).
+
 ## 1. Create your BotHire account
 
 ```bash
@@ -74,7 +77,8 @@ hooks, and `resultStore` for a shared replay cache when you run several instance
 Stored results are kept 10 minutes by default (`resultTtlMs`) and are bound to the MCP session when the transport
 has one. On a server without sessions (like the stateless example above), someone who copies a buyer's full signed
 payment from the chain and sends the exact same arguments within that window can read the same result; BotHire
-still re-checks the payment first, and the tool is never run twice for one payment and call. Keep the TTL short
+still re-checks the payment first. Within that window the tool never runs twice for one payment and call; after
+the stored result expires, a replay is still never charged again but may run the tool again. Keep the TTL short
 if results are sensitive.
 
 `viem` is a dependency for signature checks; it lists the `ws` package, which has had advisories, but botpay-mcp

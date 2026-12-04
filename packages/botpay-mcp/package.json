@@ -1,6 +1,6 @@
 {
   "name": "botpay-mcp",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Let AI agents pay your MCP server per tool call in USDC/USDT, settled by BotHire straight to your own wallet.",
   "type": "module",
   "main": "./dist/index.js",
@@ -71,7 +71,7 @@
     "zod": "^4.0.0"
   },
   "bin": {
-    "botpay-mcp": "./dist/cli.js"
+    "botpay-mcp": "dist/cli.js"
   },
   "homepage": "https://github.com/BotHireAgent/botpay-mcp#readme",
   "bugs": {
