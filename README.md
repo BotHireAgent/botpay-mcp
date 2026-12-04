@@ -17,14 +17,9 @@ Built at **ETHGlobal Agentic Markets** (December 2026). See [What was built at E
 
 Requires Node 20.3+.
 
-> **Not on npm yet.** Until the npm release, build from this repo and use the local copy. Don't run
-> `npx botpay-mcp` before then: that name isn't published, so it would fail, or run someone else's package.
->
-> ```bash
-> git clone https://github.com/BotHireAgent/botpay-mcp && cd botpay-mcp && npm install && npm run build
-> # in the commands below, use `node <clone>/packages/botpay-mcp/dist/cli.js` for `npx botpay-mcp`,
-> # and `npm install <clone>/packages/botpay-mcp` for `npm install botpay-mcp`
-> ```
+```bash
+npm install botpay-mcp
+```
 
 **1. Create your BotHire account** (once). `wallet.json` holds `{ "private_key": "0x…" }` for the wallet that
 will receive payments; it only signs a one-time wallet proof that moves no funds.
