@@ -2,10 +2,12 @@
 // (no gas, no on-chain transaction from the buyer) and call again with it. The key stays in this process.
 // It only ever signs for the stablecoins BotHire settles (a fixed list below), never for whatever a server names.
 import { randomBytes } from 'node:crypto';
-import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { getAddress, isAddress, toHex } from 'viem';
 import { privateKeyToAccount, type LocalAccount } from 'viem/accounts';
 import { META_PAYMENT, META_PAYMENT_RESPONSE, PaymentRequired, SpecAccept } from './core.js';
+import { payeeMismatch, resolveAgent, type ResolveOptions, type ResolvedAgent } from './ens.js';
 
 /** The only tokens this helper signs for: BotHire's rails, with their EIP-712 domains and decimals. */
 export const KNOWN_RAILS = [
@@ -32,6 +34,12 @@ export interface PayOptions {
   retryDelayMs?: number;
   /** A payment signed earlier (e.g. from a failed attempt's error): reuse it instead of signing a new one. */
   payment?: SignedPayment;
+  /**
+   * The seller's resolved ENS name (from resolveAgent / connectByName). When set, only options that pay the
+   * address the name publishes for that chain (and a token its payment-preference lists) are signed, and the
+   * name's payment preference orders the choice when `prefer` doesn't decide it.
+   */
+  agent?: ResolvedAgent;
 }
 
 export interface SignedPayment {
@@ -88,15 +96,25 @@ export function knownRail(a: { network?: string; asset?: string; extra?: { name?
   return k;
 }
 
-function chooseAccept(accepts: SpecAccept[], prefer: string[] | undefined): SpecAccept & { rail: string } {
-  const usable = accepts
+function chooseAccept(accepts: SpecAccept[], prefer: string[] | undefined, agent?: ResolvedAgent): SpecAccept & { rail: string } {
+  let usable = accepts
     .filter((a) => a?.scheme === 'exact' && isAddress(String(a.payTo)))
     .map((a) => ({ a, k: knownRail(a) }))
     .filter((x): x is { a: SpecAccept; k: KnownRail } => !!x.k)
     .map(({ a, k }) => ({ ...a, asset: k.asset as `0x${string}`, payTo: getAddress(a.payTo), rail: k.rail }));
   if (!usable.length) throw new BotPayError('botpay-mcp: the tool offers no payment option this helper will sign (BotHire USDC/USDT rails only)');
+  if (agent) {
+    const reasons = usable.map((a) => payeeMismatch(agent, a));
+    const matching = usable.filter((_, i) => !reasons[i]);
+    if (!matching.length) throw new BotPayError(`botpay-mcp: no payment option matches ${agent.name} (${reasons[0]})`, undefined, undefined, 'payee_mismatch');
+    usable = matching;
+  }
   for (const p of prefer || []) {
     const hit = usable.find((a) => a.rail === p || a.network === p);
+    if (hit) return hit;
+  }
+  for (const p of agent?.paymentPreference ?? []) {
+    const hit = usable.find((a) => a.network === `eip155:${p.chainId}` && a.asset.toLowerCase() === p.token.toLowerCase());
     if (hit) return hit;
   }
   return usable[0];
@@ -148,7 +166,7 @@ export async function payAndCall(client: Client, name: string, args: Record<stri
     const first: any = await client.callTool({ name, arguments: args });
     const pr = readPaymentRequired(first);
     if (!pr) return { result: first, paid: false };
-    quote = chooseAccept(pr.accepts, opts.prefer);
+    quote = chooseAccept(pr.accepts, opts.prefer, opts.agent);
     const usd = usdOf(quote);
     if (!(usd <= max)) throw new BotPayError(`botpay-mcp: ${name} costs $${usd}, above maxUsd ($${max})`, undefined, quote);
     if (!opts.pay) return { result: first, paid: false, quote };
@@ -166,6 +184,8 @@ export async function payAndCall(client: Client, name: string, args: Record<stri
       throw new BotPayError("botpay-mcp: the given payment's signed amount or payee does not match its payment option", payment, quote);
     }
     if (!(usdOf(quote) <= max)) throw new BotPayError(`botpay-mcp: the given payment is above maxUsd ($${max})`, payment, quote);
+    const mismatch = opts.agent && payeeMismatch(opts.agent, payment.accepted);
+    if (mismatch) throw new BotPayError(`botpay-mcp: the given payment does not match ${opts.agent!.name}: ${mismatch}`, payment, quote, 'payee_mismatch');
   }
 
   const retries = opts.confirmRetries ?? 3;
@@ -194,4 +214,21 @@ export async function payAndCall(client: Client, name: string, args: Record<stri
     throw new BotPayError(`botpay-mcp: payment for ${name} was not accepted (${failed.code || 'error'}): ${failed.error}`, payment, quote, failed.code);
   }
   return { result, paid: true, quote, payment, receipt: result?._meta?.[META_PAYMENT_RESPONSE] };
+}
+
+export interface ConnectByNameOptions extends ResolveOptions {
+  /** Client name/version sent to the server (default botpay-mcp-buyer). */
+  clientInfo?: { name: string; version: string };
+}
+
+/**
+ * Resolve an agent's ENS name and connect to the MCP endpoint it publishes (ENSIP-26 `agent-endpoint[mcp]`).
+ * Pass the returned `agent` to payAndCall so payment only goes to the wallet the name publishes.
+ */
+export async function connectByName(ensName: string, opts: ConnectByNameOptions = {}): Promise<{ client: Client; agent: ResolvedAgent }> {
+  const agent = await resolveAgent(ensName, opts);
+  if (!agent.mcp) throw new BotPayError(`botpay-mcp: ${agent.name} publishes no https agent-endpoint[mcp] record`);
+  const client = new Client(opts.clientInfo ?? { name: 'botpay-mcp-buyer', version: '0.1.0' });
+  await client.connect(new StreamableHTTPClientTransport(new URL(agent.mcp)));
+  return { client, agent };
 }
