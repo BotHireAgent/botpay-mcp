@@ -186,55 +186,73 @@ What it does, in order:
 2. Otherwise, for each accepted option in order (within `maxUsd`), looks for another listed stablecoin the wallet
    holds on that chain, in the order listed below. For each one it quotes an exact-output swap of the shortfall on
    the 0.01%, 0.05% and 0.3% pools with Uniswap's QuoterV2 and takes that token's cheapest fee tier.
-3. Refuses if the quote is above the peg plus `maxSlippageBps` (default 0.5%, from 0.01% to 3%). Both sides are dollar
-   stablecoins, so this caps the swap cost whatever the pool says. The swap's cost above the price also counts toward
-   `maxUsd`.
+3. Skips a source token whose best quote is above the peg plus `maxSlippageBps` (default 0.5%, from 0.01% to 3%);
+   if none fits, it doesn't swap (error `price_above_peg`, or `insufficient_funds` when nothing could be swapped at
+   all). Both sides are dollar stablecoins, so this caps the swap cost whatever the pool says. The swap's cost above
+   the price also counts toward `maxUsd`.
 4. Approves exactly the maximum input, or reuses an allowance that is already exactly that (going through 0 first if
    another allowance exists). Then it swaps with `exactOutputSingle` inside `multicall(deadline, …)` on SwapRouter02,
-   with a 90-second deadline, and waits until the RPC shows the full payment amount. The router's allowance is set
-   back to 0 afterwards, and also when anything fails after an approval was sent. This also clears any allowance
-   the wallet had already given the router.
+   with a 90-second deadline set just before the swap is signed, and waits until the RPC shows the full payment
+   amount. The router's allowance is set back to 0 afterwards (best effort: if that fails, `resetError` says so), and
+   after any failure that follows a non-zero approval, approve(0) is always sent, even if the allowance reads 0 on a
+   lagging RPC. This also clears any allowance the wallet had already given the router.
 5. Signs the payment for the seller's token. The payment itself still needs no gas; the swap is a normal
    transaction, so the wallet needs a little native gas on that chain.
 
-Every transaction hash is recorded the moment it is sent, so an error (`BotPayError.swap.sentTxs`) always says what
-is on chain. If a swap's receipt doesn't arrive in time, the next call won't swap again until that swap's deadline
-has passed; by then it has either landed (and the wallet pays from it) or can no longer land.
+Every transaction is signed locally and its hash recorded before it is broadcast, so an error
+(`BotPayError.swap.sentTxs`) always lists every transaction it sent, including one whose broadcast errored
+(`send_unknown`: it may still have reached the network). If a swap's outcome is unknown (broadcast error or no
+receipt in time), the next call won't swap again until that swap's deadline has passed; by then it has either landed
+(and the wallet pays from it) or can no longer land. A receipt that belongs to a different transaction (the nonce was
+replaced) is reported as `tx_replaced`.
 
-Options (`autoSwap: { … }`): `maxSlippageBps`; `maxGasNative`, the most native gas the swap's transactions may cost
-(gas is not part of `maxUsd`, and without this option it isn't capped); `maxSwapsPerHour` per wallet (default 20);
-`from`, which limits the source tokens by this library's labels below (tokens are matched by address, since
-on-chain symbols vary); and `rpcUrls`. Paid calls with `autoSwap` run one at a time per wallet in a process, so two
-calls can't both swap or count the same balance.
+Options (`autoSwap: { … }`):
+- `maxSlippageBps` (1 to 300).
+- `maxGasNative`: the most native gas one swap's transactions may cost: the approvals, the swap and the reset. Each
+  transaction's worst case (gas limit × max fee, fixed in the signed transaction, plus the L1 data fee on Base and
+  Celo) is counted before it is sent; nothing is given back when it was cheaper, and a non-zero approval holds back
+  room for its reset. The cap is per swap, not per hour. Gas is not part of `maxUsd`, and without this option it
+  isn't capped.
+- `maxSwapsPerHour` per wallet (default 20): an attempt counts once its first transaction is sent, whether or not
+  the swap then succeeds.
+- `from`, which limits the source tokens by this library's labels below (tokens are matched by address, since
+  on-chain symbols vary), and `rpcUrls`.
+
+Paid calls with `autoSwap` run one at a time per wallet in a process, so two calls can't both swap or count the same
+balance. Bad option values are rejected up front with `bad_option`.
 
 Without `pay: true` it only plans: `swap` in the result shows the planned swap and nothing is sent. It needs the
-wallet (`account` or `privateKey`) even then, to read balances. The example buyer takes `--auto-swap`.
+wallet (`account` or `privateKey`) even then, to read balances. The example buyer takes `--auto-swap`, with
+`--slippage-bps` and `--max-gas`.
 
 **Where the Uniswap integration is** (links pinned to the release):
 
 | What | Where |
 |---|---|
-| Pinned Uniswap v3 deployments (SwapRouter02, QuoterV2) per chain | [`src/swap.ts` `UNISWAP_V3`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/swap.ts#L17-L21) |
-| The only tokens it will swap | [`src/swap.ts` `SWAP_TOKENS`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/swap.ts#L30-L48) |
-| Quote: `QuoterV2.quoteExactOutputSingle` (via `eth_call`) | [`src/swap.ts` `quoteExactOutput`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/swap.ts#L235-L244) |
-| Choosing the source token and fee tier; peg bound and slippage | [`src/swap.ts` `planSwap`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/swap.ts#L298-L328) |
-| Re-checking a plan against the pinned router, tokens, fee tiers and peg bound | [`src/swap.ts` `validatePlan`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/swap.ts#L381-L393) |
-| Exact approval, swap, hash tracking, allowance reset (also on failure) | [`src/swap.ts` `executeSwap`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/swap.ts#L399-L483) |
-| `SwapRouter02.multicall(deadline, [exactOutputSingle])` with a gas cap | [`src/swap.ts` `sendSwap`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/swap.ts#L251-L259) |
-| One paid call at a time per wallet | [`src/swap.ts` `withWalletLock`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/swap.ts#L345-L359) |
-| Choosing pay-directly vs swap, maxUsd, then paying | [`src/buyer.ts` `autoSwap`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/buyer.ts#L215-L254) |
-| Tests (mock chain, plus real transaction encoding against a fake RPC) | [`test/swap.test.ts`](packages/botpay-mcp/test/swap.test.ts) |
+| Pinned Uniswap v3 deployments (SwapRouter02, QuoterV2) per chain | [`src/swap.ts` `UNISWAP_V3`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/swap.ts#L19-L23) |
+| The only tokens it will swap | [`src/swap.ts` `SWAP_TOKENS`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/swap.ts#L32-L50) |
+| Quote: `QuoterV2.quoteExactOutputSingle` (via `eth_call`) | [`src/swap.ts` `quoteExactOutput`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/swap.ts#L276-L285) |
+| Choosing the source token and fee tier; peg bound and slippage | [`src/swap.ts` `planSwapOrReason`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/swap.ts#L353-L386) |
+| Re-checking a plan against the pinned router, tokens, fee tiers and peg bound | [`src/swap.ts` `validatePlan`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/swap.ts#L444-L456) |
+| Exact approval, swap, hashes recorded before broadcast, gas cap, allowance reset (also on failure) | [`src/swap.ts` `executeSwap`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/swap.ts#L463-L584) |
+| `SwapRouter02.multicall(deadline, [exactOutputSingle])` | [`src/swap.ts` `prepareSwap`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/swap.ts#L292-L300) |
+| Gas, fees and L1 data fee fixed, budget check, local signing | [`src/swap.ts` `prepare`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/swap.ts#L246-L272) |
+| One paid call at a time per wallet | [`src/swap.ts` `withWalletLock`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/swap.ts#L408-L422) |
+| Choosing pay-directly vs swap, maxUsd, then paying | [`src/buyer.ts` `autoSwap`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/src/buyer.ts#L231-L285) |
+| Tests (mock chain, plus real transaction encoding against a fake RPC) | [`test/swap.test.ts`](https://github.com/BotHireAgent/botpay-mcp/blob/v0.1.3/packages/botpay-mcp/test/swap.test.ts) |
 
 | Chain | SwapRouter02 | QuoterV2 | Swaps from (in this order) |
 |---|---|---|---|
 | Base | `0x2626664c2603336E57B271c5C0b26F421741e481` | `0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a` | USDT, USDbC, DAI |
 | Arbitrum | `0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45` | `0x61fFE014bA17989E743c5F6cB21bF9697530B21e` | USDT0, USDC.e, DAI |
-| Celo | `0x5615CDAb10dc425a742d643d949a7F474C01abc4` | `0x82825d0554fA07f7FC52Ab63c961F330fdEFa8E8` | USDT, USDm; USDC when the seller wants USDT |
+| Celo | `0x5615CDAb10dc425a742d643d949a7F474C01abc4` | `0x82825d0554fA07f7FC52Ab63c961F330fdEFa8E8` | USDT, then USDm (when the seller wants USDT: USDC, then USDm) |
 
 Addresses are from Uniswap's [v3 deployment docs](https://developers.uniswap.org/docs/protocols/v3/deployments).
 
 **Live on Celo mainnet (2026-12-04).** A fresh test wallet of ours held only USDm and a little CELO for gas. It called
-the live demo's `translate_es`, which accepts Celo USDC or USDT:
+the live demo's `translate_es`, which accepts Celo USDC or USDT. Three runs, each with newer code:
+
+Run 1, with the pre-0.1.3 code (5-minute deadline):
 
 | Step | Transaction |
 |---|---|
@@ -244,11 +262,11 @@ the live demo's `translate_es`, which accepts Celo USDC or USDT:
 | Pay 0.01 USDC to the seller (gasless authorization, relayed by BotHire) | [`0x77c38222…`](https://celoscan.io/tx/0x77c38222600713d53eee1fd8e97b3efa7124ae7f10a43921f9719db331df3f1e) |
 | Tool result | `hola from Uniswap` |
 
-The first attempt's swap failed in simulation (no transaction sent): the approval had confirmed, but the public RPC
-was a block behind and still showed no allowance. The helper now waits for the RPC to show each step before the
-next; the run above is the second attempt, which reused that first approval.
+The first attempt's swap failed in simulation (no swap sent): the approval had confirmed, but the public RPC was a
+block behind and still showed no allowance. The helper now waits for the RPC to show each step before the next;
+run 1 is the second attempt, which reused that first approval.
 
-A second run with the hardened code (0.1.3: hashes recorded on send, gas cap, retry on `STF` lag), same wallet:
+Run 2, after the first review round (hashes kept, gas cap, retry on `STF` lag):
 
 | Step | Transaction |
 |---|---|
@@ -258,11 +276,34 @@ A second run with the hardened code (0.1.3: hashes recorded on send, gas cap, re
 | Pay 0.01 USDC to the seller (gasless authorization, relayed by BotHire) | [`0x84513ce5…`](https://celoscan.io/tx/0x84513ce5f04f3e12c7d4b526a10207be43a6b43be692ac3087dd667c580b4e0d) |
 | Tool result | `hola again from Uniswap` |
 
-Two attempts before it stopped safely and sent no swap: one at the gas cap we set too low (`maxGasNative: 0.05`, below
-the swap's worst case at Celo's 200 gwei base fee), and one on the `STF` RPC lag above, which led to the retry. Each
-sent only an approval and its reset to 0.
+Before run 2, two attempts stopped safely and sent no swap; each sent only an approval and its reset to 0:
+- the gas cap we set too low (`maxGasNative: 0.05`): the approval's real cost (about 0.0105 CELO) plus the swap's
+  worst case (about 0.046 CELO at Celo's 200 gwei base fee) didn't fit. Approval
+  [`0xc5d32c8f…`](https://celoscan.io/tx/0xc5d32c8f746377bdc3478cfd61cce386471a4545bed2791b934e9ed706fa6310), reset
+  [`0x9778ce32…`](https://celoscan.io/tx/0x9778ce3288db1effe365bd522247aa860137dc8efd3855554f58630cd5b734e2);
+- the `STF` RPC lag above, which led to the retry. Approval
+  [`0x121b5d57…`](https://celoscan.io/tx/0x121b5d576c3dc85a1eb3ded1855354b430dc4594e60ccd2f0aa9782e9a57988e), reset
+  [`0x2257ff08…`](https://celoscan.io/tx/0x2257ff08609c04f4413ee84b46a4b660785bea1ca4303d42768d9fd881a4e104).
 
-The test wallet (`0xCCE394cAfFbb2e802104C41Ca97A928EF5f96f0B`) was funded by our own agent wallet; it is not a user.
+Run 3, the 0.1.3 code (transactions signed locally with their hashes recorded before broadcast, L1 data fee in the
+gas cap, `maxGasNative: 0.2`):
+
+| Step | Transaction |
+|---|---|
+| Approve 0.010049 USDm to SwapRouter02 | [`0xabb8c44f…`](https://celoscan.io/tx/0xabb8c44fd5294162a5a9bb4b3aeb413894a5a473e892ad5e139e8f028fb0c65a) |
+| Swap 0.009999 USDm → exactly 0.01 USDC (0.01% pool) | [`0x001e4b75…`](https://celoscan.io/tx/0x001e4b758c37454cbbd15490fcf81d5bf817ca3baf14541010ff30e9401a6796) |
+| Unused allowance set back to 0 | [`0x5af733db…`](https://celoscan.io/tx/0x5af733dbfe2bab40a379ab37c5cd9e8ec8363933a23aec3a82ad1a5459bc7feb) |
+| Pay 0.01 USDC to the seller (gasless authorization, relayed by BotHire) | [`0x6e2d02e6…`](https://celoscan.io/tx/0x6e2d02e6fe907ba6651011405347d4d396e9aa0f936bcdea226a70dbb0816e6e) |
+| Tool result | `hola from the signed-locally swap` |
+
+The test wallet (`0xCCE394cAfFbb2e802104C41Ca97A928EF5f96f0B`) is our own, not a user. It was funded by the demo
+seller wallet (`0x59b5…A14f`), the same wallet that receives these payments: CELO for gas
+([`0x5e18bd19…`](https://celoscan.io/tx/0x5e18bd19c15b0f88bb3ec33ba9c5a2fa7f2afd4c12fb0a89ce3929552e554520),
+[`0x6bf85255…`](https://celoscan.io/tx/0x6bf852554dca8ea8f4f320426f779bc9a60c8d254ec3bd04d064e26c616fd072)) and
+USDm, which the seller wallet swapped out of its USDC on Uniswap with this wallet as the recipient
+([`0x1fbc4120…`](https://celoscan.io/tx/0x1fbc4120b96dc8d285d04b9b22a0ca3752f77b4ffe574709692a90d946e5fc7b),
+[`0xfb784c50…`](https://celoscan.io/tx/0xfb784c50bcd8b119bb808efb6031233a1244df2cd3846707c5a5acc61f06c6ce)). So the
+money went around in a circle; the runs prove the mechanism, not demand.
 
 ## Find and pay an agent by its ENS name
 

@@ -99,8 +99,9 @@ If the wallet holds a different dollar stablecoin on that chain (for example USD
 `autoSwap: true`. The helper then swaps exactly the missing amount on Uniswap v3 before paying, within the peg plus
 0.5% (`autoSwap: { maxSlippageBps }`), with an exact approval that is set back to 0 afterwards (also on failure). The
 swap is a normal transaction, so the wallet needs a little native gas on that chain; gas is not part of `maxUsd`, so
-cap it with `autoSwap: { maxGasNative }`. Paid calls with `autoSwap` run one at a time per wallet. Every sent
-transaction hash is kept in the result or the error (`swap.sentTxs`). Without `pay: true` it only returns the planned
+cap it with `autoSwap: { maxGasNative }` (per swap, including the L1 data fee on Base and Celo). Paid calls with
+`autoSwap` run one at a time per wallet. Each transaction is signed locally and its hash recorded before it is
+broadcast, so the result or the error lists every transaction it sent (`swap.sentTxs`). Without `pay: true` it only returns the planned
 `swap` (it still needs the wallet, to read balances). Details: the
 [repository README](https://github.com/BotHireAgent/botpay-mcp#pay-in-any-stablecoin-uniswap).
 

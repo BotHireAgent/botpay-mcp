@@ -15,10 +15,11 @@ const specs = [
   { label: 'UNISWAP_V3', file: SWAP, start: /^export const UNISWAP_V3\b/, end: /^};/ },
   { label: 'SWAP_TOKENS', file: SWAP, start: /^export const SWAP_TOKENS\b/, end: /^};/ },
   { label: 'quoteExactOutput', file: SWAP, start: /^ {4}async quoteExactOutput\(/, end: /^ {4}},/ },
-  { label: 'planSwap', file: SWAP, start: /^export async function planSwap\(/, end: /^}/ },
+  { label: 'planSwapOrReason', file: SWAP, start: /^export async function planSwapOrReason\(/, end: /^}/ },
   { label: 'validatePlan', file: SWAP, start: /^function validatePlan\(/, end: /^}/ },
   { label: 'executeSwap', file: SWAP, start: /^export async function executeSwap\(/, end: /^}/ },
-  { label: 'sendSwap', file: SWAP, start: /^ {4}async sendSwap\(/, end: /^ {4}},/ },
+  { label: 'prepareSwap', file: SWAP, start: /^ {4}async prepareSwap\(/, end: /^ {4}},/ },
+  { label: 'prepare', file: SWAP, start: /^ {2}const prepare = async/, end: /^ {2}};/ },
   { label: 'withWalletLock', file: SWAP, start: /^export async function withWalletLock\b/, end: /^}/ },
   { label: 'autoSwap', file: BUYER, start: /^ {4}if \(opts\.autoSwap\) \{/, end: /^ {4}}$/ },
 ];
@@ -40,5 +41,12 @@ for (const s of specs) {
   readme = readme.replace(re, (_, pre) => { n++; return `${pre}${url})`; });
   if (n === 0) throw new Error(`${s.label}: no README link found`);
   console.log(`${s.label.padEnd(18)} ${s.file}#${rangeOf(s)} (${n} link${n > 1 ? 's' : ''})`);
+}
+// Whole-file links (no line range), e.g. the tests.
+for (const f of ['packages/botpay-mcp/test/swap.test.ts']) {
+  const re = new RegExp(`\\]\\((?:https://github\\.com/BotHireAgent/botpay-mcp/blob/[^/)]+/)?${f.replace(/[.]/g, '\\.')}\\)`, 'g');
+  let n = 0;
+  readme = readme.replace(re, () => { n++; return `](https://github.com/BotHireAgent/botpay-mcp/blob/${ref}/${f})`; });
+  console.log(`${f} (${n} link${n === 1 ? '' : 's'})`);
 }
 fs.writeFileSync('README.md', readme);
