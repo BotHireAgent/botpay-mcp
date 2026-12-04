@@ -170,30 +170,37 @@ An agent's ENS name is its identity: where to reach it and which wallet it is pa
 
 A buyer connects by name and pays only an option whose `payTo` is the address the name publishes for that chain,
 in a token the name lists. A server that has been swapped or misconfigured can't redirect the payment: the helper
-refuses to sign (`BotPayError` with code `payee_mismatch`).
+refuses to sign (`BotPayError` with code `payee_mismatch`). The check is tied to the client `connectByName`
+returns, so it can't be forgotten. If an ENS read fails (RPC down, rate limited), resolution throws instead of
+treating the record as missing.
 
 ```ts
 import { connectByName, payAndCall } from 'botpay-mcp/buyer';
-const { client, agent } = await connectByName('botpay-demo.eth');
-const { result } = await payAndCall(client, 'translate_es', { text: 'hello' }, { agent, privateKey, pay: true, maxUsd: 0.05 });
+const { client } = await connectByName('botpay-demo.eth', { network: 'sepolia' });
+const { result } = await payAndCall(client, 'translate_es', { text: 'hello' }, { privateKey, pay: true, maxUsd: 0.05 });
 ```
+
+Names resolve on Ethereum mainnet ENS by default. `network: 'sepolia'` is for testing only: anyone can register a
+Sepolia name for free, so never pay real money to a name you only resolved on Sepolia without checking who owns it.
+Pass `{ client }` (a viem public client) or `{ rpcUrl }` to choose the RPC. If you build the MCP transport yourself,
+`resolveAgent(name)` + `bindAgent(client, agent)` gives the same protection.
 
 A seller checks that its name and its server agree (same endpoint; every payment option pays the published address):
 
 ```ts
-const { ok, problems } = await botpay.verifyEns('botpay-demo.eth');
+const { ok, problems } = await botpay.verifyEns('botpay-demo.eth', { network: 'sepolia' });
 ```
 
-The example buyer takes a name too: `node examples/buyer/buy.mjs botpay-demo.eth translate_es '{"text":"hello"}'`.
+The example buyer takes a name too: `node examples/buyer/buy.mjs botpay-demo.eth translate_es '{"text":"hello"}' --ens sepolia`.
 
 **Live on Sepolia (ENSv2):** [`botpay-demo.eth`](https://sepolia.app.ens.domains/botpay-demo.eth) points at the live
 demo server above. Its records name the MCP endpoint, prefer USDC then USDT on Celo and then USDC on Base, and publish
-the seller wallet `0x59b5…A14f` for Celo, Base and Ethereum. The records are kept in a resolver the name's owner
-controls: a PermissionedResolver `0x28FC…f042`. Reads go through the ENS Universal Resolver, so any
-ENS-aware client sees the same records. Resolution defaults to Sepolia; pass `{ client }` (a viem public client) or
-`{ rpcUrl }` for another network.
+the seller wallet `0x59b5…A14f` for Ethereum, Celo and Base and as the default EVM address. The records are kept in a
+resolver the name's owner controls: a PermissionedResolver `0x28FC…f042`. Reads go through the ENS Universal
+Resolver, so any ENS-aware client sees the same records.
 
-Register your own name and set the records (dry run unless `--send`; the key file stays outside the repo):
+Register your own name on Sepolia and set the records (dry run unless `--send`; it checks ownership and prints the
+plan first; the key file stays outside the repo; build the package first):
 
 ```bash
 OWNER_KEY_FILE=/path/outside/repo/wallet.json node scripts/ens-register.mjs my-agent   --endpoint https://my-site.example/mcp --payee 0xYourWallet --rails celo:USDC,base:USDC --send

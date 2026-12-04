@@ -2,7 +2,9 @@
 //
 //   node buy.mjs <server-url | name.eth> <tool> '<json args>' [--pay] [--prefer celo:USDC,base:USDC] [--max 0.1]
 //   With an ENS name, the server comes from the name's agent-endpoint[mcp] record and payment goes only to the
-//   wallet the name publishes (ENS_RPC_URL picks the network's RPC; default Sepolia).
+//   wallet the name publishes. Names resolve on Ethereum mainnet ENS; --ens sepolia uses Sepolia (testing only:
+//   anyone can register a Sepolia name). ENS_RPC_URL overrides the RPC.
+//   Only *.eth names are recognised here (the SDK also takes DNS names imported into ENS).
 //   BUYER_KEY_FILE=/path/outside/repo/buyer.json   (JSON with private_key; needed only with --pay)
 import fs from 'node:fs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -25,8 +27,9 @@ if (pay) {
 
 let client, agent;
 if (/^[^/:]+\.eth$/i.test(url)) {
-  ({ client, agent } = await connectByName(url, { rpcUrl: process.env.ENS_RPC_URL, clientInfo: { name: 'botpay-buyer-example', version: '0.1.0' } }));
-  console.log(`${agent.name} -> ${agent.mcp}`);
+  const network = flag('--ens') === 'sepolia' ? 'sepolia' : 'mainnet';
+  ({ client, agent } = await connectByName(url, { network, rpcUrl: process.env.ENS_RPC_URL, clientInfo: { name: 'botpay-buyer-example', version: '0.1.0' } }));
+  console.log(`${agent.name} (ENS on ${network}) -> ${agent.mcp}`);
 } else {
   client = new Client({ name: 'botpay-buyer-example', version: '0.1.0' });
   await client.connect(new StreamableHTTPClientTransport(new URL(url)));

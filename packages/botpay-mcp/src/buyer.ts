@@ -8,6 +8,7 @@ import { getAddress, isAddress, toHex } from 'viem';
 import { privateKeyToAccount, type LocalAccount } from 'viem/accounts';
 import { META_PAYMENT, META_PAYMENT_RESPONSE, PaymentRequired, SpecAccept } from './core.js';
 import { payeeMismatch, resolveAgent, type ResolveOptions, type ResolvedAgent } from './ens.js';
+export { resolveAgent, type ResolveOptions, type ResolvedAgent } from './ens.js';
 
 /** The only tokens this helper signs for: BotHire's rails, with their EIP-712 domains and decimals. */
 export const KNOWN_RAILS = [
@@ -35,7 +36,7 @@ export interface PayOptions {
   /** A payment signed earlier (e.g. from a failed attempt's error): reuse it instead of signing a new one. */
   payment?: SignedPayment;
   /**
-   * The seller's resolved ENS name (from resolveAgent / connectByName). When set, only options that pay the
+   * The seller's resolved ENS name (from resolveAgent; set automatically for clients from connectByName). When set, only options that pay the
    * address the name publishes for that chain (and a token its payment-preference lists) are signed, and the
    * name's payment preference orders the choice when `prefer` doesn't decide it.
    */
@@ -157,6 +158,9 @@ export async function signPayment(account: LocalAccount, accept: SpecAccept, res
  * reused for every retry (never a second signature), and any error thrown afterwards carries it.
  */
 export async function payAndCall(client: Client, name: string, args: Record<string, unknown>, opts: PayOptions = {}): Promise<PayResult> {
+  const bound = boundAgents.get(client);
+  if (bound && opts.agent && opts.agent !== bound) throw new BotPayError(`botpay-mcp: this client was connected to ${bound.name}, not ${opts.agent.name}`);
+  opts = { ...opts, agent: opts.agent ?? bound };
   const max = opts.maxUsd ?? 1;
   if (!Number.isFinite(max) || max <= 0) throw new BotPayError('botpay-mcp: maxUsd must be a positive number');
 
@@ -216,6 +220,19 @@ export async function payAndCall(client: Client, name: string, args: Record<stri
   return { result, paid: true, quote, payment, receipt: result?._meta?.[META_PAYMENT_RESPONSE] };
 }
 
+/** Clients made by connectByName, with the agent they were resolved for: payAndCall always checks the payee. */
+const boundAgents = new WeakMap<object, ResolvedAgent>();
+
+/**
+ * Bind a client to an agent's resolved name: from then on payAndCall on that client pays only the wallet the name
+ * publishes. connectByName does this for you; use it when you build the transport yourself.
+ */
+export function bindAgent(client: Client, agent: ResolvedAgent): void {
+  const prev = boundAgents.get(client);
+  if (prev && prev !== agent) throw new BotPayError(`botpay-mcp: this client is already bound to ${prev.name}`);
+  boundAgents.set(client, agent);
+}
+
 export interface ConnectByNameOptions extends ResolveOptions {
   /** Client name/version sent to the server (default botpay-mcp-buyer). */
   clientInfo?: { name: string; version: string };
@@ -223,12 +240,13 @@ export interface ConnectByNameOptions extends ResolveOptions {
 
 /**
  * Resolve an agent's ENS name and connect to the MCP endpoint it publishes (ENSIP-26 `agent-endpoint[mcp]`).
- * Pass the returned `agent` to payAndCall so payment only goes to the wallet the name publishes.
+ * payAndCall on the returned client pays only the wallet the name publishes for that chain (payee_mismatch otherwise).
  */
 export async function connectByName(ensName: string, opts: ConnectByNameOptions = {}): Promise<{ client: Client; agent: ResolvedAgent }> {
   const agent = await resolveAgent(ensName, opts);
   if (!agent.mcp) throw new BotPayError(`botpay-mcp: ${agent.name} publishes no https agent-endpoint[mcp] record`);
   const client = new Client(opts.clientInfo ?? { name: 'botpay-mcp-buyer', version: '0.1.0' });
   await client.connect(new StreamableHTTPClientTransport(new URL(agent.mcp)));
+  bindAgent(client, agent);
   return { client, agent };
 }

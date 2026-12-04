@@ -5,11 +5,11 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { z } from 'zod';
-import { decodeFunctionData, encodeFunctionResult, namehash, parseAbi } from 'viem';
+import { ContractFunctionRevertedError, decodeFunctionData, encodeErrorResult, encodeFunctionResult, namehash, parseAbi } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { BotPay } from '../src/index.js';
-import { payAndCall } from '../src/buyer.js';
-import { coinTypeForChain, dnsEncode, parsePaymentPreference, payeeMismatch, resolveAgent, DEFAULT_EVM_COIN_TYPE } from '../src/ens.js';
+import { bindAgent, payAndCall } from '../src/buyer.js';
+import { coinTypeForChain, dnsEncode, encodePaymentPreference, erc7930, parsePaymentPreference, payeeMismatch, resolveAgent, DEFAULT_EVM_COIN_TYPE } from '../src/ens.js';
 
 const SELLER = '0x1111111111111111111111111111111111111111';
 const OTHER = '0x3333333333333333333333333333333333333333';
@@ -23,14 +23,24 @@ const resolverAbi = parseAbi([
   'function addr(bytes32 node, uint256 coinType) view returns (bytes)',
 ]);
 
-/** A fake viem client whose Universal Resolver answers from `records` (unset records answer empty, like ENS). */
-function fakeEns(name: string, records: { text?: Record<string, string>; data?: Record<string, `0x${string}`>; addr?: Record<string, string> }) {
+const urAbi = parseAbi(['function resolve(bytes name, bytes data) view returns (bytes, address)', 'error ResolverNotFound(bytes name)']);
+/** What viem throws when the Universal Resolver reverts with ResolverNotFound. */
+const notFound = (dns: `0x${string}`) => new ContractFunctionRevertedError({
+  abi: urAbi, functionName: 'resolve', data: encodeErrorResult({ abi: urAbi, errorName: 'ResolverNotFound', args: [dns] }),
+});
+
+/**
+ * A fake viem client whose Universal Resolver answers from `records` (unset records answer empty, like ENS; an
+ * unknown name reverts ResolverNotFound). `fail` makes matching reads throw like a dropped or rate-limited RPC.
+ */
+function fakeEns(name: string, records: { text?: Record<string, string>; data?: Record<string, `0x${string}`>; addr?: Record<string, string> }, fail?: (fn: string, key: string) => boolean) {
   const node = namehash(name);
   const readContract = vi.fn(async ({ functionName, args }: any) => {
     if (functionName !== 'resolve') throw new Error('unexpected call');
     const [dns, calldata] = args;
-    if (dns !== dnsEncode(name)) throw new Error('ResolverNotFound');
+    if (dns !== dnsEncode(name)) throw notFound(dns);
     const { functionName: fn, args: a } = decodeFunctionData({ abi: resolverAbi, data: calldata });
+    if (fail?.(fn, String(a![1]))) throw new Error('HTTP request failed. Status: 429');
     if (a![0] !== node) throw new Error('wrong node');
     let result: any;
     if (fn === 'text') result = records.text?.[a![1] as string] ?? '';
@@ -66,6 +76,12 @@ describe('ENS encoding', () => {
     expect(coinTypeForChain(42220)).toBe(0x80000000n + 42220n);
     expect(() => coinTypeForChain(0)).toThrow();
   });
+  it('encodes ERC-7930 / ENSIP-31 like the spec and round-trips', () => {
+    expect(erc7930(8453, BASE_USDC)).toBe('0x0001000002210514833589fcd6edb6e08f4c7c32d4f71b54bda02913');
+    const prefs = [{ chainId: 42220, token: CELO_USDC }, { chainId: 8453, token: BASE_USDC }] as const;
+    expect(encodePaymentPreference([...prefs])).toBe(PREF);
+    expect(parsePaymentPreference(encodePaymentPreference([...prefs]))).toEqual(prefs);
+  });
   it('dns-encodes names', () => {
     expect(dnsEncode('botpay-demo.eth')).toBe('0x0b626f747061792d64656d6f0365746800');
   });
@@ -91,6 +107,25 @@ describe('resolveAgent', () => {
     const a = await resolveAgent('nobody.eth', { client: fakeEns('seller.eth', goodRecords) });
     expect(a.mcp).toBeNull();
     expect(a.payeeFor(42220)).toBeNull();
+  });
+});
+
+describe('resolveAgent fails closed', () => {
+  it('throws when a read fails instead of treating it as unset', async () => {
+    await expect(resolveAgent('seller.eth', { client: fakeEns('seller.eth', goodRecords, (fn, key) => fn === 'data' && key === 'payment-preference') })).rejects.toThrow(/ENS lookup/);
+    const baseCt = String(coinTypeForChain(8453));
+    await expect(resolveAgent('seller.eth', { client: fakeEns('seller.eth', goodRecords, (fn, key) => fn === 'addr' && key === baseCt) })).rejects.toThrow(/ENS lookup/);
+  });
+  it('a malformed chain record does not fall back to the default address', async () => {
+    const a = await resolveAgent('seller.eth', { client: fakeEns('seller.eth', { addr: { [String(coinTypeForChain(8453))]: '0x' + '22'.repeat(32), [String(DEFAULT_EVM_COIN_TYPE)]: OTHER } }) });
+    expect(a.payeeFor(8453)).toBeNull();
+    expect(a.payeeFor(42220)).toBe(OTHER); // empty chain record: ENSIP-19 default applies
+    expect(a.payeeFor(10)).toBeNull(); // chain never looked up
+  });
+  it('a preference record with no EVM tokens refuses every EVM token', async () => {
+    const a = await resolveAgent('seller.eth', { client: fakeEns('seller.eth', { data: { 'payment-preference': '0x00010000010100' }, addr: goodRecords.addr }) });
+    expect(a.hasPaymentPreference).toBe(true);
+    expect(payeeMismatch(a, { network: 'eip155:42220', asset: CELO_USDC, payTo: SELLER })).toMatch(/does not list/);
   });
 });
 
@@ -148,6 +183,25 @@ describe('buyer with an ENS-resolved agent', () => {
   });
 });
 
+describe('client bound by connectByName', () => {
+  it('payAndCall checks the payee even when the caller forgets `agent`', async () => {
+    const agent = await resolveAgent('seller.eth', { client: fakeEns('seller.eth', goodRecords) });
+    const unbound = quotingClient([opt('eip155:42220', CELO_USDC, OTHER, 'USDC', '2')]);
+    expect((await payAndCall(unbound, 't', {})).quote?.payTo).toBe(OTHER); // no name, no check
+    const bound = quotingClient([opt('eip155:42220', CELO_USDC, OTHER, 'USDC', '2')]);
+    bindAgent(bound, agent);
+    await expect(payAndCall(bound, 't', {})).rejects.toMatchObject({ code: 'payee_mismatch' });
+    const other = await resolveAgent('seller.eth', { client: fakeEns('seller.eth', goodRecords) });
+    await expect(payAndCall(bound, 't', {}, { agent: other })).rejects.toThrow(/connected to/);
+    expect(() => bindAgent(bound, other)).toThrow(/already bound/);
+  });
+  it('the chain-specific address wins over the default, and payTo case does not matter', async () => {
+    const a = await resolveAgent('seller.eth', { client: fakeEns('seller.eth', { addr: { [String(coinTypeForChain(42220))]: SELLER, [String(DEFAULT_EVM_COIN_TYPE)]: OTHER } }) });
+    expect(a.payeeFor(42220)).toBe(SELLER);
+    expect(payeeMismatch(a, { network: 'eip155:42220', asset: CELO_USDC, payTo: SELLER.toUpperCase().replace('0X', '0x') })).toBeNull();
+  });
+});
+
 describe('seller verifyEns', () => {
   async function seller(payTo: string) {
     const accepts = [
@@ -162,6 +216,16 @@ describe('seller verifyEns', () => {
     await new Client({ name: 'c', version: '1' }).connect(b);
     return botpay;
   }
+  it('ignores a trailing slash on the endpoint', async () => {
+    const recs = { ...goodRecords, text: { ...goodRecords.text, 'agent-endpoint[mcp]': 'https://seller.example/mcp/' } };
+    expect((await (await seller(SELLER)).verifyEns('seller.eth', { client: fakeEns('seller.eth', recs) })).ok).toBe(true);
+  });
+  it('reports that nothing was checked when no paid tool is registered', async () => {
+    const botpay = new BotPay({ apiKey: 'bh_test', endpoint: 'https://seller.example/mcp', fetch: vi.fn() as any });
+    const r = await botpay.verifyEns('seller.eth', { client: fakeEns('seller.eth', goodRecords) });
+    expect(r.ok).toBe(false);
+    expect(r.problems[0]).toMatch(/no paid tools/);
+  });
   it('passes when the name and the server agree', async () => {
     const r = await (await seller(SELLER)).verifyEns('seller.eth', { client: fakeEns('seller.eth', goodRecords) });
     expect(r).toEqual({ ok: true, name: 'seller.eth', problems: [] });

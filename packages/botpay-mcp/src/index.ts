@@ -9,8 +9,7 @@ import {
 } from './core.js';
 
 export * from './core.js';
-export * from './ens.js';
-import { payeeMismatch, resolveAgent, type ResolveOptions } from './ens.js';
+import type { ResolveOptions } from './ens.js';
 
 /** Where results of paid calls are kept, so a replayed payment returns the original result instead of re-running the tool. */
 export interface ResultStore {
@@ -230,9 +229,12 @@ export class BotPay {
    * at startup after sync(). Returns the problems found (empty when the name and the server agree).
    */
   async verifyEns(ensName: string, opts: ResolveOptions = {}): Promise<{ ok: boolean; name: string; problems: string[] }> {
+    const { resolveAgent, payeeMismatch } = await import('./ens.js'); // loaded only by sellers that use ENS
     const agent = await resolveAgent(ensName, opts);
     const problems: string[] = [];
-    if (agent.mcp !== this.endpoint) problems.push(`${agent.name} agent-endpoint[mcp] is ${agent.mcp ?? '(unset)'}, this server is ${this.endpoint}`);
+    if (!this.tools.size) problems.push('no paid tools are registered yet: call verifyEns after paidTool()');
+    const sameUrl = (a: string | null, b: string) => { try { return !!a && new URL(a).href.replace(/\/$/, '') === new URL(b).href.replace(/\/$/, ''); } catch { return false; } };
+    if (!sameUrl(agent.mcp, this.endpoint)) problems.push(`${agent.name} agent-endpoint[mcp] is ${agent.mcp ?? '(unset)'}, this server is ${this.endpoint}`);
     for (const reg of this.tools.values()) {
       let accepts: Accept[];
       try { accepts = await this.acceptsFor(reg); } catch (e) { problems.push(`${reg.name}: could not load payment options (${(e as Error).message})`); continue; }
