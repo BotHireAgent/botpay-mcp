@@ -1,6 +1,6 @@
 {
   "name": "botpay-mcp",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Let AI agents pay your MCP server per tool call in USDC/USDT, settled by BotHire straight to your own wallet.",
   "type": "module",
   "main": "./dist/index.js",
