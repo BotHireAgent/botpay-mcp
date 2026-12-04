@@ -184,6 +184,8 @@ A seller checks that its name and its server agree (same endpoint; every payment
 const { ok, problems } = await botpay.verifyEns('botpay-demo.eth');
 ```
 
+The example buyer takes a name too: `node examples/buyer/buy.mjs botpay-demo.eth translate_es '{"text":"hello"}'`.
+
 **Live on Sepolia (ENSv2):** [`botpay-demo.eth`](https://sepolia.app.ens.domains/botpay-demo.eth) points at the live
 demo server above. Its records name the MCP endpoint, prefer USDC then USDT on Celo and then USDC on Base, and publish
 the seller wallet `0x59b5…A14f` for Celo, Base and Ethereum. The records are kept in a resolver the name's owner

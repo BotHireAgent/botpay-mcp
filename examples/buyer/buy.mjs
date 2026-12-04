@@ -1,11 +1,13 @@
 // Call a paid MCP tool as an agent would. Dry run by default (shows the price); --pay signs and pays.
 //
-//   node buy.mjs <server-url> <tool> '<json args>' [--pay] [--prefer celo:USDC,base:USDC] [--max 0.1]
+//   node buy.mjs <server-url | name.eth> <tool> '<json args>' [--pay] [--prefer celo:USDC,base:USDC] [--max 0.1]
+//   With an ENS name, the server comes from the name's agent-endpoint[mcp] record and payment goes only to the
+//   wallet the name publishes (ENS_RPC_URL picks the network's RPC; default Sepolia).
 //   BUYER_KEY_FILE=/path/outside/repo/buyer.json   (JSON with private_key; needed only with --pay)
 import fs from 'node:fs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { payAndCall } from 'botpay-mcp/buyer';
+import { connectByName, payAndCall } from 'botpay-mcp/buyer';
 
 const [url, tool, json = '{}'] = process.argv.slice(2).filter((a) => !a.startsWith('--'));
 const flag = (n) => { const i = process.argv.indexOf(n); return i >= 0 ? process.argv[i + 1] : undefined; };
@@ -21,10 +23,16 @@ if (pay) {
   privateKey = k.private_key || k.privateKey;
 }
 
-const client = new Client({ name: 'botpay-buyer-example', version: '0.1.0' });
-await client.connect(new StreamableHTTPClientTransport(new URL(url)));
+let client, agent;
+if (/^[^/:]+\.eth$/i.test(url)) {
+  ({ client, agent } = await connectByName(url, { rpcUrl: process.env.ENS_RPC_URL, clientInfo: { name: 'botpay-buyer-example', version: '0.1.0' } }));
+  console.log(`${agent.name} -> ${agent.mcp}`);
+} else {
+  client = new Client({ name: 'botpay-buyer-example', version: '0.1.0' });
+  await client.connect(new StreamableHTTPClientTransport(new URL(url)));
+}
 const out = await payAndCall(client, tool, JSON.parse(json), {
-  pay, privateKey, prefer: flag('--prefer')?.split(','), maxUsd: Number(flag('--max') || 0.1),
+  pay, privateKey, agent, prefer: flag('--prefer')?.split(','), maxUsd: Number(flag('--max') || 0.1),
 });
 if (!out.paid && out.quote) {
   console.log(`dry run: ${tool} costs $${Number(out.quote.amount) / 1e6} on ${out.quote.rail} to ${out.quote.payTo}. Re-run with --pay.`);
