@@ -9,6 +9,8 @@ import {
 } from './core.js';
 
 export * from './core.js';
+export * from './ens.js';
+import { payeeMismatch, resolveAgent, type ResolveOptions } from './ens.js';
 
 /** Where results of paid calls are kept, so a replayed payment returns the original result instead of re-running the tool. */
 export interface ResultStore {
@@ -219,6 +221,27 @@ export class BotPay {
     }
     for (const t of this.tools.values()) { t.accepts = (await this.client.requirements(t.name)).accepts; t.fetchedAt = Date.now(); }
     return res;
+  }
+
+  /**
+   * Check that your ENS name points buyers here: its `agent-endpoint[mcp]` record must equal this server's endpoint,
+   * and every payment option BotHire builds for your tools must pay the address the name publishes for that chain
+   * (and use a token its payment-preference lists). Buyers who connect by name refuse to pay otherwise, so run this
+   * at startup after sync(). Returns the problems found (empty when the name and the server agree).
+   */
+  async verifyEns(ensName: string, opts: ResolveOptions = {}): Promise<{ ok: boolean; name: string; problems: string[] }> {
+    const agent = await resolveAgent(ensName, opts);
+    const problems: string[] = [];
+    if (agent.mcp !== this.endpoint) problems.push(`${agent.name} agent-endpoint[mcp] is ${agent.mcp ?? '(unset)'}, this server is ${this.endpoint}`);
+    for (const reg of this.tools.values()) {
+      let accepts: Accept[];
+      try { accepts = await this.acceptsFor(reg); } catch (e) { problems.push(`${reg.name}: could not load payment options (${(e as Error).message})`); continue; }
+      for (const a of accepts) {
+        const why = payeeMismatch(agent, a);
+        if (why) problems.push(`${reg.name}: ${why}`);
+      }
+    }
+    return { ok: problems.length === 0, name: agent.name, problems };
   }
 
   /** BotHire's full payment options (kept internally for settle), refreshed after the TTL. */

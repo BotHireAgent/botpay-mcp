@@ -14,6 +14,10 @@
       "types": "./dist/buyer.d.ts",
       "import": "./dist/buyer.js"
     },
+    "./ens": {
+      "types": "./dist/ens.d.ts",
+      "import": "./dist/ens.js"
+    },
     "./testing": {
       "types": "./dist/testing.d.ts",
       "import": "./dist/testing.js"
@@ -41,7 +45,8 @@
     "payments",
     "usdc",
     "usdt",
-    "stablecoin"
+    "stablecoin",
+    "ens"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
