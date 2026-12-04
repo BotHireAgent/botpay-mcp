@@ -5,6 +5,10 @@ settles it into **your own wallet**; it pays the network fee and never holds the
 
 Requires Node 20.3+.
 
+> **Not on npm yet.** Until the npm release, build from https://github.com/BotHireAgent/botpay-mcp and use
+> `node <clone>/packages/botpay-mcp/dist/cli.js` in place of `npx botpay-mcp`, and
+> `npm install <clone>/packages/botpay-mcp` in place of `npm install botpay-mcp`.
+
 ## 1. Create your BotHire account
 
 ```bash
