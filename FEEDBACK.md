@@ -21,17 +21,24 @@ mainnet is in the README.
 
 ## What was confusing, or cost us time
 
-1. **SwapRouter02 has no `deadline` field, and the docs don't say how to get one.** The v3 guides and the original
-   SwapRouter's `ExactOutputSingleParams` have a `deadline`; SwapRouter02's `IV3SwapRouter` structs don't. We only
-   found `multicall(uint256 deadline, bytes[] data)` by reading `PeripheryValidationExtended` / `MulticallExtended`
-   in swap-router-contracts. A one-line note on the deployment page ("SwapRouter02 structs have no deadline: wrap
-   the call in `multicall(deadline, [data])`") would have saved us real time. For agents a deadline is not
-   optional: they retry, and a stale swap landing minutes later is a real risk.
-2. **QuoterV2 is a `nonpayable` function you must simulate.** It works with `eth_call` / viem `simulateContract`,
-   but the ABI says state-changing, so typed clients steer you toward `writeContract`. A short "call it with
-   eth_call, never send it" warning at the top of the QuoterV2 reference would help newcomers.
-3. **Which router should a new integration use?** The deployment page says UniversalRouter is "the current
-   preferred entrypoint … replacing SwapRouter02", while many v3 guides and examples still use SwapRouter / SwapRouter02. For a single
+1. **SwapRouter02 has no `deadline` field, and we couldn't find in the docs how to add one.** The original
+   SwapRouter's `ExactOutputSingleParams` has a `deadline`; SwapRouter02's
+   [`IV3SwapRouter`](https://github.com/Uniswap/swap-router-contracts/blob/main/contracts/interfaces/IV3SwapRouter.sol)
+   structs don't. We couldn't find the answer in the v3 guides or the deployment pages, and only found
+   `multicall(uint256 deadline, bytes[] data)` by reading
+   [`MulticallExtended.sol`](https://github.com/Uniswap/swap-router-contracts/blob/main/contracts/base/MulticallExtended.sol)
+   (its `checkDeadline`) in swap-router-contracts. A one-line note on the deployment page ("SwapRouter02 structs
+   have no deadline: wrap the call in `multicall(deadline, [data])`") would have saved us real time. For agents a
+   deadline is not optional: they retry, and a stale swap landing minutes later is a real risk.
+2. **Calling QuoterV2 from a typed client.** The source is clear about why the quote functions aren't `view`
+   ([`IQuoterV2.sol`](https://github.com/Uniswap/v3-periphery/blob/main/contracts/interfaces/IQuoterV2.sol): "not
+   marked view because they rely on calling non-view functions and reverting to compute the result … should not be
+   called on-chain"). The catch is on the client side: viem's typed `readContract` only accepts `view`/`pure`
+   functions, so you have to know to use `simulateContract` (an `eth_call`) instead. A three-line client snippet
+   next to the QuoterV2 reference (viem and ethers) would save newcomers the detour.
+3. **Which router should a new integration use?** The deployment page says "The UniversalRouter contract is the
+   current preferred entrypoint for ERC20 and NFT swaps, replacing, among other contracts, SwapRouter02", while many
+   v3 guides and examples still use SwapRouter / SwapRouter02. For a single
    exact-output v3 swap, SwapRouter02 needs one ERC-20 approval and one call. UniversalRouter needs Permit2 (an
    approval to Permit2, then a permit) and command encoding. We chose SwapRouter02 for simplicity and the smallest
    approval surface. A short decision guide ("one swap from a script or agent: use X; a wallet UI: use Y") would
@@ -40,18 +47,23 @@ mainnet is in the README.
    for the Trading API (routing across v2/v3/v4 and UniswapX), but a keyless or low-rate "agent sandbox" tier would
    let open-source libraries ship a working default. Every user of a library like ours would otherwise have to sign
    up before the first swap.
-5. **Token naming drift.** Celo's `cUSD` now returns `symbol() = "USDm"` ("Mento Dollar"). Explorers and our own
-   lists disagreed for a while. This isn't Uniswap's fault, but token lists that track renames (with the old name as
-   an alias) would help integrators who match on symbols.
+5. **On-chain symbols are unreliable labels.** What `symbol()` returns today (2026-12-04) on the tokens we swap:
+   Celo's former cUSD (`0x765D…`) returns `"USDm"` / name `"Mento Dollar"` while Blockscout displays `USDM`; Celo
+   USDT returns `"USD₮"`; Arbitrum USDT0 returns `"USD₮0"`; and Arbitrum's bridged USDC.e (`0xFF97…`) returns
+   `"USDC"`, the same as native USDC. So we match tokens by address only and keep our own labels. This isn't
+   Uniswap's fault, but token lists that carry a stable display label plus aliases (old names, ASCII forms) would
+   help every integrator that shows or accepts token names.
 
 ## A bug class worth documenting (not a Uniswap bug)
 
 **Approve, then swap, against a load-balanced public RPC.** On Celo mainnet our approval confirmed (we had the
-receipt), and the swap's pre-send simulation immediately reverted with `STF`. The RPC node that served the
-simulation was a block behind and still saw zero allowance. Any "approve then swap" agent on public RPCs will hit
-this. The fix is to poll `allowance()` until it reflects the approval before simulating the swap, and to poll the
-output balance before using it. It would be worth a sentence in the "executing a swap" guides, because `STF` gives
-no hint that the cause is RPC lag rather than a missing approval.
+receipt), and the swap's pre-send simulation immediately reverted with `STF`. It was most likely served by a node a
+block behind: the allowance read back as 0 right after the receipt. It happened again later even after we polled
+`allowance()` until it showed the approval: one read reached a node that had the approval, and the simulation a
+node that didn't. Any "approve then swap" agent on public RPCs will hit this. What works for us: poll `allowance()`
+until it reflects the approval, retry the swap's simulation on `STF` for a bounded time (nothing is sent until a
+simulation passes), and poll the output balance before using it. It would be worth a sentence in the "executing a
+swap" guides, because `STF` gives no hint that the cause is RPC lag rather than a missing approval.
 
 ## Missing pieces we would use
 
