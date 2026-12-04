@@ -6,12 +6,14 @@
 // the agent can spend is bounded by the peg: at most `amountOut * (1 + maxSlippageBps)`, whatever the quote says.
 // The approval is for exactly that maximum. After the swap, and also when anything fails after an approval was sent,
 // the router's allowance is set back to 0 (best effort; this also clears any allowance the wallet had already given
-// the router). Every transaction hash is recorded the moment it is sent, so an error always says what is on chain.
+// the router). Each transaction is signed locally and its hash recorded before it is broadcast, so an error always
+// lists every transaction that was sent (or may have been sent).
 import {
   BaseError, ContractFunctionRevertedError, createPublicClient, createWalletClient, encodeFunctionData, erc20Abi,
-  getAddress, http, parseEther, type Chain, type LocalAccount, type Transport,
+  getAddress, http, keccak256, parseEther, type Chain, type LocalAccount, type Transport,
 } from 'viem';
 import { arbitrum, base, celo } from 'viem/chains';
+import { estimateL1Fee } from 'viem/op-stack';
 
 /** Official Uniswap v3 deployments this helper will swap through (mainnet only). */
 export const UNISWAP_V3: Record<number, { chain: Chain; router: `0x${string}`; quoter: `0x${string}` }> = {
@@ -91,20 +93,27 @@ export interface AutoSwapOptions {
   /** Only swap from these tokens, by this library's labels in SWAP_TOKENS (default: every stablecoin listed for the chain). */
   from?: string[];
   /**
-   * Most native gas (ETH on Base/Arbitrum, CELO on Celo) the swap's transactions may cost in total, e.g. 0.1. Before
-   * each transaction its worst case (gas limit × max fee, both fixed in the transaction) must fit in what is left; once
-   * it confirms, only its real cost is counted. Gas is not counted in maxUsd; without this option it is not capped (a
-   * dishonest RPC could quote a high fee).
+   * Most native gas (ETH on Base/Arbitrum, CELO on Celo) one swap's transactions may cost in total, e.g. 0.1: the
+   * approvals, the swap and the allowance reset. Each transaction's worst case (gas limit × max fee, both fixed in the
+   * signed transaction, plus the L1 data fee on Base and Celo) is counted before it is sent, and nothing is given back
+   * when it turns out cheaper; a non-zero approval also holds back room for its reset. If a receipt shows more than
+   * was counted, the extra is counted too. The cap is per swap, not per hour (maxSwapsPerHour limits how often). Gas is
+   * not counted in maxUsd; without this option it is not capped (a dishonest RPC could quote a high fee).
    */
   maxGasNative?: number;
-  /** Most swaps per wallet per hour in this process (default 20). */
+  /** Most swap attempts per wallet per hour in this process (default 20; a positive integer). An attempt counts once its first transaction is sent. */
   maxSwapsPerHour?: number;
   /** Chain access, for tests. Defaults to a viem client per chain. */
   io?: (chainId: number) => SwapIO;
 }
 
-/** What a send returns: the hash (known before any wait) and the most it can cost in native gas (wei). */
-export interface Sent { hash: `0x${string}`; maxCostWei: bigint }
+/**
+ * A transaction signed locally and not yet broadcast: its hash is known before anything is sent, and `maxCostWei`
+ * is the most it can cost in native gas (gas limit × max fee, plus the L1 data fee on OP-stack chains).
+ */
+export interface Sent { hash: `0x${string}`; maxCostWei: bigint; raw?: `0x${string}` }
+
+export interface SwapParams { tokenIn: `0x${string}`; tokenOut: `0x${string}`; fee: number; recipient: `0x${string}`; amountOut: bigint; amountInMaximum: bigint; deadline: bigint }
 
 /** What the helper needs from a chain. The default uses viem; tests pass a mock. */
 export interface SwapIO {
@@ -112,10 +121,15 @@ export interface SwapIO {
   allowance(token: `0x${string}`, owner: `0x${string}`, spender: `0x${string}`): Promise<bigint>;
   /** Uniswap QuoterV2.quoteExactOutputSingle; null if the quoter reverts (no pool, not enough liquidity). RPC failures throw. */
   quoteExactOutput(tokenIn: `0x${string}`, tokenOut: `0x${string}`, amountOut: bigint, fee: number): Promise<bigint | null>;
-  /** Simulate, then send; returns as soon as the transaction is sent. Refuses if it could cost more than `gasBudgetWei`. */
-  sendApprove(token: `0x${string}`, spender: `0x${string}`, amount: bigint, gasBudgetWei?: bigint): Promise<Sent>;
-  sendSwap(p: { tokenIn: `0x${string}`; tokenOut: `0x${string}`; fee: number; recipient: `0x${string}`; amountOut: bigint; amountInMaximum: bigint; deadline: bigint }, gasBudgetWei?: bigint): Promise<Sent>;
-  /** Wait for a sent transaction and return what it actually cost in native gas (wei); throws tx_reverted or tx_timeout. */
+  /** Simulate, fix gas and fees, and sign locally; nothing is sent. Refuses (gas_cap) if it could cost more than `gasBudgetWei`. */
+  prepareApprove(token: `0x${string}`, spender: `0x${string}`, amount: bigint, gasBudgetWei?: bigint): Promise<Sent>;
+  prepareSwap(p: SwapParams, gasBudgetWei?: bigint): Promise<Sent>;
+  /** Broadcast a prepared transaction. If this throws, the transaction may still have reached the network. */
+  broadcast(tx: Sent): Promise<void>;
+  /**
+   * Wait for a broadcast transaction and return what it actually cost in native gas (wei, including any L1 data fee);
+   * throws tx_reverted, tx_timeout, or tx_replaced (another transaction took its nonce).
+   */
   waitFor(hash: `0x${string}`, timeoutMs: number): Promise<bigint | void>;
 }
 
@@ -183,10 +197,30 @@ export function slippageBps(opts: AutoSwapOptions): number {
 }
 
 function gasBudgetOf(opts: AutoSwapOptions): bigint | undefined {
-  if (opts.maxGasNative === undefined) return undefined;
-  if (!Number.isFinite(opts.maxGasNative) || opts.maxGasNative <= 0) throw new SwapError('autoSwap.maxGasNative must be a positive number', 'bad_option');
-  return parseEther(String(opts.maxGasNative));
+  const g = opts.maxGasNative;
+  if (g === undefined) return undefined;
+  if (typeof g !== 'number' || !Number.isFinite(g) || g <= 0 || g >= 1e6) throw new SwapError('autoSwap.maxGasNative must be a positive number below 1,000,000', 'bad_option');
+  const wei = parseEther(g.toFixed(18));
+  if (wei <= 0n) throw new SwapError('autoSwap.maxGasNative is too small', 'bad_option');
+  return wei;
 }
+
+function maxSwapsOf(opts: AutoSwapOptions): number {
+  const n = opts.maxSwapsPerHour ?? DEFAULT_MAX_SWAPS_PER_HOUR;
+  if (!Number.isInteger(n) || n < 1) throw new SwapError('autoSwap.maxSwapsPerHour must be a positive integer', 'bad_option');
+  return n;
+}
+
+/** Check every autoSwap option up front (also for a dry run); throws bad_option. */
+export function validateAutoSwapOptions(opts: AutoSwapOptions): void {
+  slippageBps(opts);
+  gasBudgetOf(opts);
+  maxSwapsOf(opts);
+}
+
+/** Chains that charge an L1 data fee on top of L2 gas (OP stack). */
+const OP_STACK = new Set([8453, 42220]);
+const GAS_PRICE_ORACLE = '0x420000000000000000000000000000000000000F' as const;
 
 /** True if the error is the contract reverting (as opposed to the RPC failing). */
 function isRevert(e: unknown): boolean {
@@ -208,26 +242,33 @@ export function viemSwapIO(account: LocalAccount | undefined, chainId: number, r
     return { wallet, account };
   };
   const rpcError = (e: unknown) => new SwapError(`RPC error: ${(e as Error)?.message ?? e}`, 'rpc_error');
-  /** Estimate gas and fees, refuse if over budget, fix them in the transaction, send, and return the hash right away. */
-  const send = async (req: any, budget?: bigint): Promise<Sent> => {
+  /** Estimate gas, fees and the L1 data fee; refuse if over budget; fix them in the transaction and sign it locally. */
+  const prepare = async (to: `0x${string}`, data: `0x${string}`, budget?: bigint): Promise<Sent> => {
     const { wallet, account } = needWallet();
-    let gas: bigint; let maxFeePerGas: bigint; let maxPriorityFeePerGas: bigint;
+    let gas: bigint; let maxFeePerGas: bigint; let maxPriorityFeePerGas: bigint; let l1Fee = 0n;
     try {
-      gas = await pub.estimateContractGas({ ...req, account });
+      gas = await pub.estimateGas({ account, to, data });
       const fees = await pub.estimateFeesPerGas();
       maxFeePerGas = fees.maxFeePerGas ?? fees.gasPrice ?? 0n;
       maxPriorityFeePerGas = fees.maxPriorityFeePerGas ?? 0n;
+      if (OP_STACK.has(chainId)) l1Fee = await estimateL1Fee(pub as any, { account, to, data, chain: dep.chain, gasPriceOracleAddress: GAS_PRICE_ORACLE } as any);
     } catch (e) {
       if (isRevert(e)) throw new SwapError(`simulation reverted: ${(e as Error)?.message ?? e}`, 'tx_would_revert');
       throw rpcError(e);
     }
     gas = (gas * 12n) / 10n; // headroom
-    const maxCostWei = gas * maxFeePerGas;
+    const maxCostWei = gas * maxFeePerGas + (l1Fee * 15n) / 10n;
     if (budget !== undefined && maxCostWei > budget) {
       throw new SwapError(`the next transaction could cost ${maxCostWei} wei of gas, above what is left of autoSwap.maxGasNative (${budget} wei)`, 'gas_cap');
     }
-    const hash = await wallet.writeContract({ ...req, account, chain: dep.chain, gas, maxFeePerGas, maxPriorityFeePerGas });
-    return { hash, maxCostWei };
+    let raw: `0x${string}`;
+    try {
+      const req = await wallet.prepareTransactionRequest({ account, chain: dep.chain, to, data, gas, maxFeePerGas, maxPriorityFeePerGas } as any);
+      raw = await wallet.signTransaction(req as any);
+    } catch (e) {
+      throw rpcError(e);
+    }
+    return { hash: keccak256(raw), maxCostWei, raw };
   };
   return {
     balanceOf: (token, owner) => pub.readContract({ address: token, abi: erc20Abi, functionName: 'balanceOf', args: [owner] }),
@@ -242,30 +283,40 @@ export function viemSwapIO(account: LocalAccount | undefined, chainId: number, r
         throw rpcError(e);
       }
     },
-    async sendApprove(token, spender, amount, budget) {
+    async prepareApprove(token, spender, amount, budget) {
       const { account } = needWallet();
-      const { request } = await pub.simulateContract({ account, address: token, abi: erc20Abi, functionName: 'approve', args: [spender, amount] })
+      await pub.simulateContract({ account, address: token, abi: erc20Abi, functionName: 'approve', args: [spender, amount] })
         .catch((e) => { throw isRevert(e) ? new SwapError(`approve would revert: ${(e as Error)?.message ?? e}`, 'tx_would_revert') : rpcError(e); });
-      return send(request, budget);
+      return prepare(token, encodeFunctionData({ abi: erc20Abi, functionName: 'approve', args: [spender, amount] }), budget);
     },
-    async sendSwap(p, budget) {
+    async prepareSwap(p, budget) {
       const { account } = needWallet();
       const call = encodeFunctionData({ abi: ROUTER_ABI, functionName: 'exactOutputSingle', args: [{
         tokenIn: p.tokenIn, tokenOut: p.tokenOut, fee: p.fee, recipient: p.recipient, amountOut: p.amountOut, amountInMaximum: p.amountInMaximum, sqrtPriceLimitX96: 0n }] });
       // multicall(deadline, …) makes the router reject the swap after the deadline.
-      const { request } = await pub.simulateContract({ account, address: dep.router, abi: ROUTER_ABI, functionName: 'multicall', args: [p.deadline, [call]] })
+      await pub.simulateContract({ account, address: dep.router, abi: ROUTER_ABI, functionName: 'multicall', args: [p.deadline, [call]] })
         .catch((e) => { throw isRevert(e) ? new SwapError(`swap would revert: ${(e as Error)?.message ?? e}`, 'tx_would_revert') : rpcError(e); });
-      return send(request, budget);
+      return prepare(dep.router, encodeFunctionData({ abi: ROUTER_ABI, functionName: 'multicall', args: [p.deadline, [call]] }), budget);
+    },
+    async broadcast(tx) {
+      const { wallet } = needWallet();
+      if (!tx.raw) throw new SwapError('nothing to broadcast', 'swap_failed');
+      await wallet.sendRawTransaction({ serializedTransaction: tx.raw });
     },
     async waitFor(hash, timeoutMs) {
-      let r;
+      let r: any;
+      let replaced = false;
       try {
-        r = await pub.waitForTransactionReceipt({ hash, timeout: timeoutMs });
+        r = await pub.waitForTransactionReceipt({ hash, timeout: timeoutMs, onReplaced: () => { replaced = true; } });
       } catch (e) {
         throw new SwapError(`no receipt for ${hash} within ${Math.round(timeoutMs / 1000)}s: ${(e as Error)?.message ?? e}`, 'tx_timeout');
       }
+      if (replaced || String(r.transactionHash).toLowerCase() !== hash.toLowerCase()) {
+        throw new SwapError(`transaction ${hash} was replaced by ${r.transactionHash}`, 'tx_replaced');
+      }
       if (r.status !== 'success') throw new SwapError(`transaction ${hash} reverted`, 'tx_reverted');
-      return r.gasUsed * (r.effectiveGasPrice ?? 0n);
+      const l1 = r.l1Fee === undefined || r.l1Fee === null ? 0n : BigInt(r.l1Fee);
+      return BigInt(r.gasUsed) * BigInt(r.effectiveGasPrice ?? 0n) + l1;
     },
   };
 }
@@ -290,22 +341,28 @@ export async function hasFunds(owner: `0x${string}`, network: string, asset: str
   return bal >= amount;
 }
 
+/** Why no swap could be planned: nothing to swap from, or every source's quote was above the peg bound. */
+export type NoPlanReason = 'unsupported' | 'already_funded' | 'no_source' | 'price_above_peg';
+
 /**
  * Plan a swap that leaves the wallet with `amount` of the payment token: swap exactly the shortfall from the first
  * listed stablecoin (in SWAP_TOKENS order) the wallet holds enough of, through that token's cheapest fee tier whose
- * quote stays within the peg bound. Returns null when no source can cover it. RPC failures throw.
+ * quote stays within the peg bound. Sources whose best quote is above the bound are skipped. Says why when there is
+ * no plan. RPC failures throw.
  */
-export async function planSwap(owner: `0x${string}`, network: string, asset: string, amount: bigint, account: LocalAccount | undefined, opts: AutoSwapOptions = {}): Promise<SwapPlan | null> {
+export async function planSwapOrReason(owner: `0x${string}`, network: string, asset: string, amount: bigint, account: LocalAccount | undefined, opts: AutoSwapOptions = {}):
+  Promise<{ plan: SwapPlan; reason?: undefined } | { plan?: undefined; reason: NoPlanReason }> {
   const slip = slippageBps(opts);
   const chainId = chainIdOf(network);
-  if (chainId === null || !UNISWAP_V3[chainId]) return null;
+  if (chainId === null || !UNISWAP_V3[chainId]) return { reason: 'unsupported' };
   const to = stableToken(chainId, asset);
-  if (!to) return null;
+  if (!to) return { reason: 'unsupported' };
   const io = ioFor(account, chainId, opts);
   const have = await io.balanceOf(to.address, owner);
-  if (have >= amount) return null;
+  if (have >= amount) return { reason: 'already_funded' };
   const amountOut = amount - have;
   const allowed = opts.from?.map((s) => s.toLowerCase());
+  let abovePeg = false;
   for (const from of SWAP_TOKENS[chainId]) {
     if (from.address === to.address) continue;
     if (allowed && !allowed.includes(from.symbol.toLowerCase())) continue;
@@ -318,13 +375,19 @@ export async function planSwap(owner: `0x${string}`, network: string, asset: str
       if (q === null || q <= 0n) continue;
       if (!best || q < best.quotedIn) best = { fee, quotedIn: q };
     }
-    if (!best || best.quotedIn > pegMax) continue;
+    if (!best) continue;
+    if (best.quotedIn > pegMax) { if (bal >= best.quotedIn) abovePeg = true; continue; }
     const withSlip = (best.quotedIn * BigInt(10_000 + slip) + 9_999n) / 10_000n;
     const amountInMaximum = withSlip < pegMax ? withSlip : pegMax;
     if (bal < amountInMaximum) continue;
-    return { chainId, from, to, fee: best.fee, amountOut, target: amount, quotedIn: best.quotedIn, amountInMaximum, maxUsd: Number(amountInMaximum) / 10 ** from.decimals, slippageBps: slip };
+    return { plan: { chainId, from, to, fee: best.fee, amountOut, target: amount, quotedIn: best.quotedIn, amountInMaximum, maxUsd: Number(amountInMaximum) / 10 ** from.decimals, slippageBps: slip } };
   }
-  return null;
+  return { reason: abovePeg ? 'price_above_peg' : 'no_source' };
+}
+
+/** planSwapOrReason without the reason: the plan, or null. */
+export async function planSwap(owner: `0x${string}`, network: string, asset: string, amount: bigint, account: LocalAccount | undefined, opts: AutoSwapOptions = {}): Promise<SwapPlan | null> {
+  return (await planSwapOrReason(owner, network, asset, amount, account, opts)).plan ?? null;
 }
 
 /**
@@ -358,12 +421,13 @@ export async function withWalletLock<T>(owner: string, fn: () => Promise<T>): Pr
   }
 }
 
-/** Swaps whose outcome is unknown (the receipt wait timed out), per wallet and chain, until their deadline has passed. */
+/** Swaps whose outcome is unknown (broadcast failed or the receipt wait timed out), per wallet and chain, until their deadline has passed. */
 const pendingSwaps = new Map<string, { hash: `0x${string}`; deadline: number }>();
 const recentSwaps = new Map<string, number[]>();
 
-/** Throws if a swap from this wallet on this chain may still land, or if the wallet has used up its swaps for the hour. */
+/** Throws if a swap from this wallet on this chain may still land, or if the wallet has used up its swap attempts for the hour. */
 export function checkSwapAllowed(owner: string, chainId: number, opts: AutoSwapOptions): void {
+  const limit = maxSwapsOf(opts);
   const k = `${owner.toLowerCase()}:${chainId}`;
   const p = pendingSwaps.get(k);
   const now = Date.now() / 1000;
@@ -371,10 +435,9 @@ export function checkSwapAllowed(owner: string, chainId: number, opts: AutoSwapO
     throw new SwapError(`an earlier swap (${p.hash}) may still land until ${new Date(p.deadline * 1000).toISOString()}; retry after that`, 'swap_pending', { sentTxs: [p.hash] });
   }
   if (p) pendingSwaps.delete(k);
-  const limit = opts.maxSwapsPerHour ?? DEFAULT_MAX_SWAPS_PER_HOUR;
   const recent = (recentSwaps.get(owner.toLowerCase()) ?? []).filter((t) => t > Date.now() - 3_600_000);
   recentSwaps.set(owner.toLowerCase(), recent);
-  if (recent.length >= limit) throw new SwapError(`this wallet already swapped ${recent.length} times in the last hour (autoSwap.maxSwapsPerHour is ${limit})`, 'swap_rate_limited');
+  if (recent.length >= limit) throw new SwapError(`this wallet already made ${recent.length} swap attempts in the last hour (autoSwap.maxSwapsPerHour is ${limit})`, 'swap_rate_limited');
 }
 
 /** Check a plan against the pinned router, tokens, fee tiers and the peg bound before sending anything. */
@@ -393,8 +456,9 @@ function validatePlan(plan: SwapPlan, opts: AutoSwapOptions): { from: StableToke
 }
 
 /**
- * Run a planned swap: exact approval, exact-output swap with a deadline, unused allowance set back to 0. Every hash
- * is recorded as soon as it is sent; on any failure after an approval, the allowance is set back to 0 (best effort).
+ * Run a planned swap: exact approval, exact-output swap with a deadline, unused allowance set back to 0. Each
+ * transaction is signed locally and its hash recorded before it is broadcast; a broadcast that errors is treated as
+ * possibly sent. On any failure after a non-zero approval, approve(0) is always sent (best effort).
  */
 export async function executeSwap(plan: SwapPlan, owner: `0x${string}`, account: LocalAccount | undefined,
   opts: AutoSwapOptions & { pollMs?: number; lagTimeoutMs?: number; receiptTimeoutMs?: number } = {}): Promise<SwapResult> {
@@ -402,6 +466,7 @@ export async function executeSwap(plan: SwapPlan, owner: `0x${string}`, account:
   const router = UNISWAP_V3[plan.chainId].router;
   const io = ioFor(account, plan.chainId, opts);
   let budget = gasBudgetOf(opts);
+  let resetReserve = 0n;
   const step = opts.pollMs ?? 1500;
   const lagMs = opts.lagTimeoutMs ?? 60_000;
   const receiptMs = opts.receiptTimeoutMs ?? RECEIPT_TIMEOUT_MS;
@@ -411,38 +476,70 @@ export async function executeSwap(plan: SwapPlan, owner: `0x${string}`, account:
   let resetTx: `0x${string}` | undefined;
   let resetError: string | undefined;
   let approvedNonZero = false;
+  let counted = false;
   const reserved = new Map<string, bigint>();
-  const spend = (s: Sent) => { sentTxs.push(s.hash); reserved.set(s.hash, s.maxCostWei); if (budget !== undefined) budget -= s.maxCostWei; return s.hash; };
-  /** Wait for a transaction; once it confirms, count its real cost instead of its worst case. */
+  const ownerKey = owner.toLowerCase();
+  /** Count the attempt toward maxSwapsPerHour once its first transaction is about to go out. */
+  const countAttempt = () => {
+    if (counted) return;
+    counted = true;
+    recentSwaps.set(ownerKey, [...(recentSwaps.get(ownerKey) ?? []), Date.now()]);
+  };
+  /** Record the hash and take the worst-case cost from the budget BEFORE broadcasting; a broadcast error means "may be sent". */
+  const send = async (tx: Sent): Promise<`0x${string}`> => {
+    countAttempt();
+    sentTxs.push(tx.hash);
+    reserved.set(tx.hash, tx.maxCostWei);
+    if (budget !== undefined) budget -= tx.maxCostWei;
+    try {
+      await io.broadcast(tx);
+    } catch (e) {
+      throw new SwapError(`broadcasting ${tx.hash} failed; it may still have been sent: ${(e as Error)?.message ?? e}`, 'send_unknown');
+    }
+    return tx.hash;
+  };
+  /** Wait for a transaction. Nothing is given back when it was cheaper than counted; if it cost more, the extra is counted. */
   const confirm = async (h: `0x${string}`) => {
     const actual = await io.waitFor(h, receiptMs);
     const r = reserved.get(h) ?? 0n;
-    if (budget !== undefined && typeof actual === 'bigint' && actual < r) budget += r - actual;
+    if (budget !== undefined && typeof actual === 'bigint' && actual > r) budget -= actual - r;
   };
   const partial = (): Partial<SwapResult> => ({ ...plan, approveTxs: [...approveTxs], sentTxs: [...sentTxs], ...(swapTx ? { swapTx } : {}), ...(resetTx ? { resetTx } : {}), ...(resetError ? { resetError } : {}) });
-  const reset = async () => {
+  /** Set the router's allowance back to 0. After a failure this never trusts a read of 0 (the RPC may be behind). */
+  const reset = async (force: boolean) => {
     try {
-      if ((await io.allowance(from.address, owner, router)) === 0n) return;
-      resetTx = spend(await io.sendApprove(from.address, router, 0n, budget));
+      if (!force && (await io.allowance(from.address, owner, router)) === 0n) return;
+      const room = budget === undefined ? undefined : budget + resetReserve;
+      const tx = await io.prepareApprove(from.address, router, 0n, room);
+      if (budget !== undefined) { budget += resetReserve; resetReserve = 0n; }
+      resetTx = await send(tx);
       await confirm(resetTx);
     } catch (e) {
       resetError = (e as Error)?.message ?? String(e);
     }
   };
   checkSwapAllowed(owner, plan.chainId, opts);
-  const deadline = Math.floor(Date.now() / 1000) + SWAP_DEADLINE_SECONDS;
   try {
     const current = await io.allowance(from.address, owner, router);
     if (current !== plan.amountInMaximum) {
       // Tokens like USDT require the allowance to go through 0 before it changes.
       if (current !== 0n) {
-        const h = spend(await io.sendApprove(from.address, router, 0n, budget));
+        const h = await send(await io.prepareApprove(from.address, router, 0n, budget));
         approveTxs.push(h);
         await confirm(h);
         await until(async () => (await io.allowance(from.address, owner, router)) === 0n, 'the allowance reset', lagMs, step);
       }
+      const tx = await io.prepareApprove(from.address, router, plan.amountInMaximum, budget);
+      // Hold back room for the reset (about what this approval costs) before sending a non-zero approval.
+      if (budget !== undefined) {
+        if (budget - tx.maxCostWei < tx.maxCostWei) {
+          throw new SwapError(`autoSwap.maxGasNative leaves no room for the approval plus its reset (${2n * tx.maxCostWei} wei needed, ${budget} left)`, 'gas_cap');
+        }
+        resetReserve = tx.maxCostWei;
+        budget -= resetReserve;
+      }
       approvedNonZero = true;
-      const h = spend(await io.sendApprove(from.address, router, plan.amountInMaximum, budget));
+      const h = await send(tx);
       approveTxs.push(h);
       await confirm(h);
       await until(async () => (await io.allowance(from.address, owner, router)) === plan.amountInMaximum, 'the approval', lagMs, step);
@@ -450,33 +547,37 @@ export async function executeSwap(plan: SwapPlan, owner: `0x${string}`, account:
       approvedNonZero = true; // an allowance of exactly this amount is reused, and reset afterwards like our own
     }
     // A load-balanced RPC can show the approval on one node and simulate the swap on another that is still behind,
-    // where it fails with STF (the transferFrom failed). Nothing is sent until a simulation passes, so retry those.
-    const swapParams = { tokenIn: from.address, tokenOut: to.address, fee: plan.fee, recipient: owner, amountOut: plan.amountOut, amountInMaximum: plan.amountInMaximum, deadline: BigInt(deadline) };
+    // where it fails with STF (the transferFrom failed). Nothing is signed or sent until a simulation passes, so only
+    // those pre-send failures are retried; a broadcast is never retried.
     const lagEnd = Date.now() + lagMs;
-    let sent: Sent;
+    let prepared: Sent;
+    let deadline: number;
     for (;;) {
+      deadline = Math.floor(Date.now() / 1000) + SWAP_DEADLINE_SECONDS; // fresh for each attempt, right before signing
       try {
-        sent = await io.sendSwap(swapParams, budget);
+        prepared = await io.prepareSwap({ tokenIn: from.address, tokenOut: to.address, fee: plan.fee, recipient: owner, amountOut: plan.amountOut, amountInMaximum: plan.amountInMaximum, deadline: BigInt(deadline) }, budget);
         break;
       } catch (e) {
-        if (/\bSTF\b/.test(String((e as Error)?.message ?? '')) && Date.now() < lagEnd) { await new Promise((r) => setTimeout(r, step)); continue; }
+        const se = e as SwapError;
+        if (se?.code === 'tx_would_revert' && /\bSTF\b/.test(String(se.message ?? '')) && Date.now() < lagEnd) { await new Promise((r) => setTimeout(r, step)); continue; }
         throw e;
       }
     }
-    swapTx = spend(sent);
-    recentSwaps.set(owner.toLowerCase(), [...(recentSwaps.get(owner.toLowerCase()) ?? []), Date.now()]);
+    swapTx = prepared.hash;
     try {
+      await send(prepared);
       await confirm(swapTx);
     } catch (e) {
-      if ((e as SwapError)?.code === 'tx_timeout') pendingSwaps.set(`${owner.toLowerCase()}:${plan.chainId}`, { hash: swapTx, deadline });
+      const code = (e as SwapError)?.code;
+      if (code === 'tx_timeout' || code === 'send_unknown') pendingSwaps.set(`${ownerKey}:${plan.chainId}`, { hash: swapTx, deadline });
       throw e;
     }
     // Pay only once the RPC shows the full payment amount.
     await until(async () => (await io.balanceOf(to.address, owner)) >= plan.target, 'the swapped tokens', lagMs, step);
-    await reset();
+    await reset(false);
     return { ...plan, from, to, approveTxs, swapTx, sentTxs, ...(resetTx ? { resetTx } : {}), ...(resetError ? { resetError } : {}) };
   } catch (e) {
-    if (approvedNonZero) await reset();
+    if (approvedNonZero) await reset(true);
     if (e instanceof SwapError) throw new SwapError(e.message, e.code, partial());
     throw new SwapError(`swap failed: ${(e as Error)?.message ?? e}`, 'swap_failed', partial());
   }
