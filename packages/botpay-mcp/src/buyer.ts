@@ -8,9 +8,9 @@ import { getAddress, isAddress, toHex } from 'viem';
 import { privateKeyToAccount, type LocalAccount } from 'viem/accounts';
 import { META_PAYMENT, META_PAYMENT_RESPONSE, PaymentRequired, SpecAccept } from './core.js';
 import { payeeMismatch, resolveAgent, type ResolveOptions, type ResolvedAgent } from './ens.js';
-import { executeSwap, hasFunds, planSwap, SwapError, withWalletLock, type AutoSwapOptions, type SwapPlan, type SwapResult } from './swap.js';
+import { executeSwap, hasFunds, planSwapOrReason, SwapError, validateAutoSwapOptions, withWalletLock, type AutoSwapOptions, type SwapPlan, type SwapResult } from './swap.js';
 export { resolveAgent, type ResolveOptions, type ResolvedAgent } from './ens.js';
-export { SWAP_TOKENS, UNISWAP_V3, SwapError, type AutoSwapOptions, type SwapIO, type Sent, type SwapPlan, type SwapResult } from './swap.js';
+export { SWAP_TOKENS, UNISWAP_V3, SwapError, type AutoSwapOptions, type SwapIO, type SwapParams, type Sent, type SwapPlan, type SwapResult, type StableToken, type NoPlanReason } from './swap.js';
 
 /** The only tokens this helper signs for: BotHire's rails, with their EIP-712 domains and decimals. */
 export const KNOWN_RAILS = [
@@ -141,21 +141,37 @@ function chooseAccept(accepts: SpecAccept[], prefer: string[] | undefined, agent
 
 /**
  * autoSwap: the first ranked option the wallet can already pay; else the first one a stablecoin swap can fund.
- * Returns the option and, when needed, the swap plan.
+ * Returns the option and, when needed, the swap plan. An RPC failure on one option's chain doesn't stop the others;
+ * it is reported only when no option could be funded.
  */
 async function fundedChoice(ranked: (SpecAccept & { rail: string; usd: number })[], owner: `0x${string}`, account: LocalAccount | undefined, swapOpts: AutoSwapOptions, max: number):
-  Promise<{ quote: SpecAccept & { rail: string }; plan?: SwapPlan; total?: number; overBudget?: boolean } | null> {
-  for (const a of ranked) if (await hasFunds(owner, a.network, a.asset, BigInt(a.amount), account, swapOpts)) return { quote: a };
-  let over: { quote: SpecAccept & { rail: string }; plan: SwapPlan; total: number; overBudget: true } | null = null;
+  Promise<{ quote: SpecAccept & { rail: string }; plan?: SwapPlan; total?: number; overBudget?: boolean } | { none: 'insufficient_funds' | 'price_above_peg'; error?: unknown }> {
+  let error: unknown;
   for (const a of ranked) {
-    const plan = await planSwap(owner, a.network, a.asset, BigInt(a.amount), account, swapOpts);
-    if (!plan) continue;
+    try {
+      if (await hasFunds(owner, a.network, a.asset, BigInt(a.amount), account, swapOpts)) return { quote: a };
+    } catch (e) { error ??= e; }
+  }
+  let over: { quote: SpecAccept & { rail: string }; plan: SwapPlan; total: number; overBudget: true } | null = null;
+  let abovePeg = false;
+  for (const a of ranked) {
+    let r: Awaited<ReturnType<typeof planSwapOrReason>>;
+    try {
+      r = await planSwapOrReason(owner, a.network, a.asset, BigInt(a.amount), account, swapOpts);
+    } catch (e) {
+      if ((e as SwapError)?.code === 'bad_option') throw e;
+      error ??= e;
+      continue;
+    }
+    if (!r.plan) { if (r.reason === 'price_above_peg') abovePeg = true; continue; }
+    const plan = r.plan;
     // The swap's cost above the payment counts toward maxUsd.
     const total = a.usd + Math.max(0, plan.maxUsd - Number(plan.amountOut) / 10 ** plan.to.decimals);
     if (total <= max) return { quote: a, plan, total };
     over ??= { quote: a, plan, total, overBudget: true };
   }
-  return over;
+  if (over) return over;
+  return { none: abovePeg ? 'price_above_peg' : 'insufficient_funds', ...(error !== undefined ? { error } : {}) };
 }
 
 /** USD value of an option, or null when its amount is malformed (such options are skipped under autoSwap). */
@@ -216,6 +232,7 @@ export async function payAndCall(client: Client, name: string, args: Record<stri
       const account = opts.account ?? (opts.privateKey ? privateKeyToAccount(opts.privateKey) : undefined);
       if (!account) throw new BotPayError('botpay-mcp: autoSwap needs account or privateKey (it reads the wallet balances)', undefined, undefined, 'no_account');
       const swapOpts: AutoSwapOptions = opts.autoSwap === true ? {} : opts.autoSwap;
+      try { validateAutoSwapOptions(swapOpts); } catch (e) { throw new BotPayError(`botpay-mcp: ${(e as Error).message}`, undefined, undefined, 'bad_option'); }
       const ranked = rankAccepts(pr.accepts, opts.prefer, opts.agent)
         .map((a) => ({ ...a, usd: usdOrNull(a) }))
         .filter((a): a is SpecAccept & { rail: string; usd: number } => a.usd !== null);
@@ -227,9 +244,18 @@ export async function payAndCall(client: Client, name: string, args: Record<stri
         try {
           funded = await fundedChoice(affordable, account.address, account, swapOpts, max);
         } catch (e) {
-          throw new BotPayError(`botpay-mcp: could not check balances or quote a swap: ${(e as Error)?.message ?? e}`, undefined, stripUsd(affordable[0]), (e as SwapError)?.code ?? 'swap_unavailable');
+          throw new BotPayError(`botpay-mcp: ${(e as Error)?.message ?? e}`, undefined, stripUsd(affordable[0]), (e as SwapError)?.code ?? 'swap_unavailable');
         }
-        if (!funded) throw new BotPayError(`botpay-mcp: the wallet can't pay ${name}: it holds neither an accepted token nor a stablecoin that can be swapped into one`, undefined, stripUsd(affordable[0]), 'insufficient_funds');
+        if ('none' in funded) {
+          if (funded.error !== undefined) {
+            const e = funded.error as SwapError;
+            throw new BotPayError(`botpay-mcp: could not check balances or quote a swap: ${e?.message ?? e}`, undefined, stripUsd(affordable[0]), e?.code ?? 'swap_unavailable');
+          }
+          if (funded.none === 'price_above_peg') {
+            throw new BotPayError(`botpay-mcp: the wallet could swap into a token ${name} accepts, but every quote is above the peg plus the slippage cap; not swapping`, undefined, stripUsd(affordable[0]), 'price_above_peg');
+          }
+          throw new BotPayError(`botpay-mcp: the wallet can't pay ${name}: it holds neither an accepted token nor a stablecoin that can be swapped into one`, undefined, stripUsd(affordable[0]), 'insufficient_funds');
+        }
         const q = stripUsd(funded.quote);
         if (funded.overBudget) throw new BotPayError(`botpay-mcp: ${name} plus the swap could cost up to $${funded.total!.toFixed(6)}, above maxUsd ($${max})`, undefined, q, undefined, funded.plan);
         if (!opts.pay) return { result: first, paid: false, quote: q, ...(funded.plan ? { swap: funded.plan } : {}) };
@@ -248,7 +274,12 @@ export async function payAndCall(client: Client, name: string, args: Record<stri
       // Hold the wallet lock through the payment, so a second call can't count the same balance or race the swap.
       return withWalletLock(account.address, async () => {
         const r = (await run()) as { quote: SpecAccept & { rail: string }; swapDone?: SwapResult; account: LocalAccount };
-        const signed = await signPayment(r.account, r.quote, pr.resource?.url ?? `mcp://tool/${name}`);
+        let signed: SignedPayment;
+        try {
+          signed = await signPayment(r.account, r.quote, pr.resource?.url ?? `mcp://tool/${name}`);
+        } catch (e) {
+          throw new BotPayError(`botpay-mcp: could not sign the payment after the swap: ${(e as Error)?.message ?? e}`, undefined, r.quote, 'sign_failed', r.swapDone);
+        }
         return finishPaid(client, name, args, opts, signed, r.quote, r.swapDone);
       });
     }
