@@ -8,7 +8,9 @@ import { getAddress, isAddress, toHex } from 'viem';
 import { privateKeyToAccount, type LocalAccount } from 'viem/accounts';
 import { META_PAYMENT, META_PAYMENT_RESPONSE, PaymentRequired, SpecAccept } from './core.js';
 import { payeeMismatch, resolveAgent, type ResolveOptions, type ResolvedAgent } from './ens.js';
+import { executeSwap, hasFunds, planSwap, SwapError, type AutoSwapOptions, type SwapPlan, type SwapResult } from './swap.js';
 export { resolveAgent, type ResolveOptions, type ResolvedAgent } from './ens.js';
+export { SWAP_TOKENS, UNISWAP_V3, SwapError, type AutoSwapOptions, type SwapPlan, type SwapResult } from './swap.js';
 
 /** The only tokens this helper signs for: BotHire's rails, with their EIP-712 domains and decimals. */
 export const KNOWN_RAILS = [
@@ -41,6 +43,13 @@ export interface PayOptions {
    * name's payment preference orders the choice when `prefer` doesn't decide it.
    */
   agent?: ResolvedAgent;
+  /**
+   * If the wallet doesn't hold the token a tool accepts, swap another dollar stablecoin it holds on the same chain
+   * into exactly the missing amount on Uniswap v3, then pay. With it, the helper first picks an accepted option the
+   * wallet can already pay, and swaps only when none can. The swap is a normal transaction: the wallet needs a little
+   * native gas on that chain. The swap's cost above the price counts toward maxUsd. Without `pay`, it only plans.
+   */
+  autoSwap?: boolean | AutoSwapOptions;
 }
 
 export interface SignedPayment {
@@ -56,11 +65,13 @@ export interface PayResult {
   quote?: SpecAccept & { rail: string };
   payment?: SignedPayment;
   receipt?: { success: boolean; transaction?: string; network: string; payer: string; replayed?: boolean };
+  /** The Uniswap swap planned (dry run) or made before paying, when autoSwap was needed. */
+  swap?: SwapPlan | SwapResult;
 }
 
 /** Thrown after a payment was signed: carries the payment so it can be retried instead of paying again. */
 export class BotPayError extends Error {
-  constructor(message: string, readonly payment?: SignedPayment, readonly quote?: PayResult['quote'], readonly code?: string) {
+  constructor(message: string, readonly payment?: SignedPayment, readonly quote?: PayResult['quote'], readonly code?: string, readonly swap?: Partial<SwapResult>) {
     super(message);
     this.name = 'BotPayError';
   }
@@ -97,7 +108,8 @@ export function knownRail(a: { network?: string; asset?: string; extra?: { name?
   return k;
 }
 
-function chooseAccept(accepts: SpecAccept[], prefer: string[] | undefined, agent?: ResolvedAgent): SpecAccept & { rail: string } {
+/** Usable options, best first: `prefer`, then the name's payment preference, then the server's order. */
+function rankAccepts(accepts: SpecAccept[], prefer: string[] | undefined, agent?: ResolvedAgent): (SpecAccept & { rail: string })[] {
   let usable = accepts
     .filter((a) => a?.scheme === 'exact' && isAddress(String(a.payTo)))
     .map((a) => ({ a, k: knownRail(a) }))
@@ -110,15 +122,32 @@ function chooseAccept(accepts: SpecAccept[], prefer: string[] | undefined, agent
     if (!matching.length) throw new BotPayError(`botpay-mcp: no payment option matches ${agent.name} (${reasons[0]})`, undefined, undefined, 'payee_mismatch');
     usable = matching;
   }
-  for (const p of prefer || []) {
-    const hit = usable.find((a) => a.rail === p || a.network === p);
-    if (hit) return hit;
-  }
+  const ranked: (SpecAccept & { rail: string })[] = [];
+  const add = (a: (typeof usable)[number] | undefined) => { if (a && !ranked.includes(a)) ranked.push(a); };
+  for (const p of prefer || []) for (const a of usable) if (a.rail === p || a.network === p) add(a);
   for (const p of agent?.paymentPreference ?? []) {
-    const hit = usable.find((a) => a.network === `eip155:${p.chainId}` && a.asset.toLowerCase() === p.token.toLowerCase());
-    if (hit) return hit;
+    for (const a of usable) if (a.network === `eip155:${p.chainId}` && a.asset.toLowerCase() === p.token.toLowerCase()) add(a);
   }
-  return usable[0];
+  for (const a of usable) add(a);
+  return ranked;
+}
+
+function chooseAccept(accepts: SpecAccept[], prefer: string[] | undefined, agent?: ResolvedAgent): SpecAccept & { rail: string } {
+  return rankAccepts(accepts, prefer, agent)[0];
+}
+
+/**
+ * autoSwap: the first ranked option the wallet can already pay; else the first one a stablecoin swap can fund.
+ * Returns the option and, when needed, the swap plan.
+ */
+async function fundedChoice(ranked: (SpecAccept & { rail: string })[], owner: `0x${string}`, account: LocalAccount | undefined, swapOpts: AutoSwapOptions):
+  Promise<{ quote: SpecAccept & { rail: string }; plan?: SwapPlan } | null> {
+  for (const a of ranked) if (await hasFunds(owner, a.network, a.asset, BigInt(a.amount), account, swapOpts)) return { quote: a };
+  for (const a of ranked) {
+    const plan = await planSwap(owner, a.network, a.asset, BigInt(a.amount), account, swapOpts);
+    if (plan) return { quote: a, plan };
+  }
+  return null;
 }
 
 /** USD value of an option, using the token's real decimals; throws on a malformed amount. */
@@ -166,6 +195,7 @@ export async function payAndCall(client: Client, name: string, args: Record<stri
 
   let payment = opts.payment;
   let quote: PayResult['quote'];
+  let swapDone: SwapResult | undefined;
   if (!payment) {
     const first: any = await client.callTool({ name, arguments: args });
     const pr = readPaymentRequired(first);
@@ -173,8 +203,36 @@ export async function payAndCall(client: Client, name: string, args: Record<stri
     quote = chooseAccept(pr.accepts, opts.prefer, opts.agent);
     const usd = usdOf(quote);
     if (!(usd <= max)) throw new BotPayError(`botpay-mcp: ${name} costs $${usd}, above maxUsd ($${max})`, undefined, quote);
-    if (!opts.pay) return { result: first, paid: false, quote };
     const account = opts.account ?? (opts.privateKey ? privateKeyToAccount(opts.privateKey) : undefined);
+    let plan: SwapPlan | undefined;
+    if (opts.autoSwap && account) {
+      const swapOpts: AutoSwapOptions = opts.autoSwap === true ? {} : opts.autoSwap;
+      const ranked = rankAccepts(pr.accepts, opts.prefer, opts.agent).filter((a) => usdOf(a) <= max);
+      let funded: Awaited<ReturnType<typeof fundedChoice>>;
+      try {
+        funded = await fundedChoice(ranked, account.address, account, swapOpts);
+      } catch (e) {
+        throw new BotPayError(`botpay-mcp: could not check balances or quote a swap: ${(e as Error)?.message ?? e}`, undefined, quote, (e as SwapError)?.code ?? 'swap_unavailable');
+      }
+      if (!funded) throw new BotPayError(`botpay-mcp: the wallet can't pay ${name}: it holds neither an accepted token nor a stablecoin that can be swapped into one`, undefined, quote, 'insufficient_funds');
+      quote = funded.quote;
+      plan = funded.plan;
+      if (plan) {
+        // The swap's cost above the payment counts toward maxUsd.
+        const total = usdOf(quote) + Math.max(0, plan.maxUsd - Number(plan.amountOut) / 10 ** plan.to.decimals);
+        if (!(total <= max)) throw new BotPayError(`botpay-mcp: ${name} plus the swap could cost up to $${total.toFixed(6)}, above maxUsd ($${max})`, undefined, quote, undefined, plan);
+      }
+      if (!opts.pay) return { result: first, paid: false, quote, ...(plan ? { swap: plan } : {}) };
+      if (plan) {
+        try {
+          swapDone = await executeSwap(plan, account.address, account, swapOpts);
+        } catch (e) {
+          const se = e as SwapError;
+          throw new BotPayError(`botpay-mcp: the swap before paying ${name} failed (${se.code ?? 'swap_failed'}): ${se.message}`, undefined, quote, se.code ?? 'swap_failed', se.partial ?? plan);
+        }
+      }
+    }
+    if (!opts.pay) return { result: first, paid: false, quote };
     if (!account) throw new BotPayError('botpay-mcp: pass account or privateKey to pay', undefined, quote);
     payment = await signPayment(account, quote, pr.resource?.url ?? `mcp://tool/${name}`);
   } else {
@@ -211,13 +269,13 @@ export async function payAndCall(client: Client, name: string, args: Record<stri
     if (!again || again.code !== 'still_confirming') break;
   }
   if (lastError !== undefined) {
-    throw new BotPayError(`botpay-mcp: could not complete the paid call to ${name}: ${(lastError as Error)?.message ?? lastError}. Retry with opts.payment to avoid paying twice.`, payment, quote);
+    throw new BotPayError(`botpay-mcp: could not complete the paid call to ${name}: ${(lastError as Error)?.message ?? lastError}. Retry with opts.payment to avoid paying twice.`, payment, quote, undefined, swapDone);
   }
   const failed = readPaymentRequired(result);
   if (failed) {
-    throw new BotPayError(`botpay-mcp: payment for ${name} was not accepted (${failed.code || 'error'}): ${failed.error}`, payment, quote, failed.code);
+    throw new BotPayError(`botpay-mcp: payment for ${name} was not accepted (${failed.code || 'error'}): ${failed.error}`, payment, quote, failed.code, swapDone);
   }
-  return { result, paid: true, quote, payment, receipt: result?._meta?.[META_PAYMENT_RESPONSE] };
+  return { result, paid: true, quote, payment, receipt: result?._meta?.[META_PAYMENT_RESPONSE], ...(swapDone ? { swap: swapDone } : {}) };
 }
 
 /**
