@@ -7,7 +7,8 @@
 //   anyone can register a Sepolia name, so paying one needs --pay-testnet-name). ENS_RPC_URL overrides the RPC.
 //   Only *.eth names are recognised here (the SDK also takes DNS names imported into ENS).
 //   --auto-swap: if the wallet lacks the token the tool accepts, swap another stablecoin it holds on that chain into
-//   exactly the missing amount on Uniswap v3 first (needs a little native gas there; --slippage-bps, default 50).
+//   exactly the missing amount on Uniswap v3 first (needs a little native gas there; --slippage-bps, default 50;
+//   --max-gas caps the swap's gas in the chain's native token, e.g. 0.1 on Celo, 0.0005 on Base).
 //   With --auto-swap the dry run also needs BUYER_KEY_FILE, to read the wallet's balances; nothing is sent without --pay.
 import fs from 'node:fs';
 import { parseArgs } from 'node:util';
@@ -15,13 +16,13 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { connectByName, payAndCall } from 'botpay-mcp/buyer';
 
-const usage = "usage: node buy.mjs <server-url | name.eth> <tool> '<json args>' [--pay] [--prefer …] [--max 0.1] [--ens mainnet|sepolia] [--auto-swap [--slippage-bps 50]]";
+const usage = "usage: node buy.mjs <server-url | name.eth> <tool> '<json args>' [--pay] [--prefer …] [--max 0.1] [--ens mainnet|sepolia] [--auto-swap [--slippage-bps 50] [--max-gas 0.1]]";
 let parsed;
 try {
   parsed = parseArgs({
     allowPositionals: true, strict: true,
     options: { pay: { type: 'boolean' }, prefer: { type: 'string' }, max: { type: 'string' }, ens: { type: 'string' }, 'pay-testnet-name': { type: 'boolean' },
-      'auto-swap': { type: 'boolean' }, 'slippage-bps': { type: 'string' } },
+      'auto-swap': { type: 'boolean' }, 'slippage-bps': { type: 'string' }, 'max-gas': { type: 'string' } },
   });
 } catch (e) { console.error(`${e.message}\n${usage}`); process.exit(1); }
 const { values: o, positionals } = parsed;
@@ -54,7 +55,7 @@ if (/^[^/:]+\.eth$/i.test(url)) {
 }
 const out = await payAndCall(client, tool, JSON.parse(json), {
   pay, privateKey, prefer: o.prefer?.split(','), maxUsd: Number(o.max || 0.1),
-  ...(o['auto-swap'] ? { autoSwap: { maxSlippageBps: Number(o['slippage-bps'] || 50) } } : {}),
+  ...(o['auto-swap'] ? { autoSwap: { maxSlippageBps: Number(o['slippage-bps'] || 50), ...(o['max-gas'] ? { maxGasNative: Number(o['max-gas']) } : {}) } } : {}),
 });
 const s = out.swap;
 const fmt = (v, d) => (Number(v) / 10 ** d).toString();
