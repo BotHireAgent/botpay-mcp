@@ -230,19 +230,23 @@ export class BotPay {
    */
   async verifyEns(ensName: string, opts: ResolveOptions = {}): Promise<{ ok: boolean; name: string; problems: string[] }> {
     const { resolveAgent, payeeMismatch } = await import('./ens.js'); // loaded only by sellers that use ENS
-    const agent = await resolveAgent(ensName, opts);
-    const problems: string[] = [];
+    const all: Accept[][] = [];
+    const loadErrors: string[] = [];
+    for (const reg of this.tools.values()) {
+      try { all.push(await this.acceptsFor(reg)); } catch (e) { all.push([]); loadErrors.push(`${reg.name}: could not load payment options (${(e as Error).message})`); }
+    }
+    const chains = [...new Set(all.flat().map((a) => Number(/^eip155:(\d+)$/.exec(a.network)?.[1])).filter((n) => Number.isSafeInteger(n) && n > 0))];
+    const agent = await resolveAgent(ensName, { ...opts, chains: [...(opts.chains ?? []), ...chains] });
+    const problems: string[] = [...loadErrors];
     if (!this.tools.size) problems.push('no paid tools are registered yet: call verifyEns after paidTool()');
     const sameUrl = (a: string | null, b: string) => { try { return !!a && new URL(a).href.replace(/\/$/, '') === new URL(b).href.replace(/\/$/, ''); } catch { return false; } };
     if (!sameUrl(agent.mcp, this.endpoint)) problems.push(`${agent.name} agent-endpoint[mcp] is ${agent.mcp ?? '(unset)'}, this server is ${this.endpoint}`);
-    for (const reg of this.tools.values()) {
-      let accepts: Accept[];
-      try { accepts = await this.acceptsFor(reg); } catch (e) { problems.push(`${reg.name}: could not load payment options (${(e as Error).message})`); continue; }
-      for (const a of accepts) {
+    [...this.tools.values()].forEach((reg, i) => {
+      for (const a of all[i]) {
         const why = payeeMismatch(agent, a);
         if (why) problems.push(`${reg.name}: ${why}`);
       }
-    }
+    });
     return { ok: problems.length === 0, name: agent.name, problems };
   }
 

@@ -158,9 +158,9 @@ export async function signPayment(account: LocalAccount, accept: SpecAccept, res
  * reused for every retry (never a second signature), and any error thrown afterwards carries it.
  */
 export async function payAndCall(client: Client, name: string, args: Record<string, unknown>, opts: PayOptions = {}): Promise<PayResult> {
-  const bound = boundAgents.get(client);
-  if (bound && opts.agent && opts.agent !== bound) throw new BotPayError(`botpay-mcp: this client was connected to ${bound.name}, not ${opts.agent.name}`);
-  opts = { ...opts, agent: opts.agent ?? bound };
+  const bound = boundAgentOf(client);
+  if (bound && opts.agent && opts.agent.name !== bound.name) throw new BotPayError(`botpay-mcp: this client was connected to ${bound.name}, not ${opts.agent.name}`);
+  opts = { ...opts, agent: bound ?? opts.agent }; // the binding wins: it is what the client actually connected to
   const max = opts.maxUsd ?? 1;
   if (!Number.isFinite(max) || max <= 0) throw new BotPayError('botpay-mcp: maxUsd must be a positive number');
 
@@ -220,17 +220,26 @@ export async function payAndCall(client: Client, name: string, args: Record<stri
   return { result, paid: true, quote, payment, receipt: result?._meta?.[META_PAYMENT_RESPONSE] };
 }
 
-/** Clients made by connectByName, with the agent they were resolved for: payAndCall always checks the payee. */
+/**
+ * Clients made by connectByName, with the agent they were resolved for: payAndCall always checks the payee. Kept in
+ * a WeakMap and, as a backstop for proxies or prototype copies of the client, on a non-writable symbol property.
+ */
 const boundAgents = new WeakMap<object, ResolvedAgent>();
+const BOUND = Symbol.for('botpay-mcp/bound-agent');
+function boundAgentOf(client: object): ResolvedAgent | undefined {
+  return boundAgents.get(client) ?? ((client as any)?.[BOUND] as ResolvedAgent | undefined);
+}
 
 /**
  * Bind a client to an agent's resolved name: from then on payAndCall on that client pays only the wallet the name
  * publishes. connectByName does this for you; use it when you build the transport yourself.
  */
 export function bindAgent(client: Client, agent: ResolvedAgent): void {
-  const prev = boundAgents.get(client);
+  const prev = boundAgentOf(client);
   if (prev && prev !== agent) throw new BotPayError(`botpay-mcp: this client is already bound to ${prev.name}`);
+  if (prev) return;
   boundAgents.set(client, agent);
+  try { Object.defineProperty(client, BOUND, { value: agent, writable: false, configurable: false, enumerable: false }); } catch { /* frozen client: WeakMap only */ }
 }
 
 export interface ConnectByNameOptions extends ResolveOptions {

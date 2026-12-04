@@ -87,6 +87,23 @@ const { result, receipt } = await payAndCall(client, 'translate', { text: 'hello
 
 It only signs for BotHire's rails (USDC on Base, Arbitrum and Celo; USDT on Celo).
 
+## ENS: find and pay an agent by name
+
+An agent can publish its MCP endpoint (ENSIP-26 `agent-endpoint[mcp]`), the stablecoins it takes (ENSIP-31
+`payment-preference`) and its wallet per chain (`addr`) on its ENS name. A buyer that connects by name pays only the
+address the name publishes for that chain, in a token the name lists; otherwise it refuses with `payee_mismatch`.
+
+```ts
+import { connectByName, payAndCall } from 'botpay-mcp/buyer';
+const { client } = await connectByName('my-agent.eth');            // mainnet ENS; { network: 'sepolia' } for testing
+await payAndCall(client, 'translate', { text: 'hi' }, { privateKey, pay: true, maxUsd: 0.1 });
+```
+
+Sellers check their name against their server with `await botpay.verifyEns('my-agent.eth')` (returns
+`{ ok, problems }`). Lower-level helpers (`resolveAgent`, `parsePaymentPreference`, `encodePaymentPreference`,
+`payeeMismatch`) are in `botpay-mcp/ens`. ENS reads fail closed: an RPC error throws instead of counting as
+"no record". Use an RPC you control (`rpcUrl`) when real money depends on the answer.
+
 ## Local testing
 
 ```ts

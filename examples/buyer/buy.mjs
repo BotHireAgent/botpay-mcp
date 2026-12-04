@@ -1,20 +1,34 @@
 // Call a paid MCP tool as an agent would. Dry run by default (shows the price); --pay signs and pays.
 //
-//   node buy.mjs <server-url | name.eth> <tool> '<json args>' [--pay] [--prefer celo:USDC,base:USDC] [--max 0.1]
+//   node buy.mjs <server-url | name.eth> <tool> '<json args>' [--pay] [--prefer celo:USDC,base:USDC] [--max 0.1] [--ens mainnet|sepolia]
+//   BUYER_KEY_FILE=/path/outside/repo/buyer.json   (JSON with private_key; needed only with --pay)
 //   With an ENS name, the server comes from the name's agent-endpoint[mcp] record and payment goes only to the
 //   wallet the name publishes. Names resolve on Ethereum mainnet ENS; --ens sepolia uses Sepolia (testing only:
-//   anyone can register a Sepolia name). ENS_RPC_URL overrides the RPC.
+//   anyone can register a Sepolia name, so paying one needs --pay-testnet-name). ENS_RPC_URL overrides the RPC.
 //   Only *.eth names are recognised here (the SDK also takes DNS names imported into ENS).
-//   BUYER_KEY_FILE=/path/outside/repo/buyer.json   (JSON with private_key; needed only with --pay)
 import fs from 'node:fs';
+import { parseArgs } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { connectByName, payAndCall } from 'botpay-mcp/buyer';
 
-const [url, tool, json = '{}'] = process.argv.slice(2).filter((a) => !a.startsWith('--'));
-const flag = (n) => { const i = process.argv.indexOf(n); return i >= 0 ? process.argv[i + 1] : undefined; };
-if (!url || !tool) { console.error('usage: node buy.mjs <server-url> <tool> \'<json args>\' [--pay]'); process.exit(1); }
-const pay = process.argv.includes('--pay');
+const usage = "usage: node buy.mjs <server-url | name.eth> <tool> '<json args>' [--pay] [--prefer …] [--max 0.1] [--ens mainnet|sepolia]";
+let parsed;
+try {
+  parsed = parseArgs({
+    allowPositionals: true, strict: true,
+    options: { pay: { type: 'boolean' }, prefer: { type: 'string' }, max: { type: 'string' }, ens: { type: 'string' }, 'pay-testnet-name': { type: 'boolean' } },
+  });
+} catch (e) { console.error(`${e.message}\n${usage}`); process.exit(1); }
+const { values: o, positionals } = parsed;
+const [url, tool, json = '{}'] = positionals;
+if (!url || !tool || positionals.length > 3) { console.error(usage); process.exit(1); }
+if (o.ens && o.ens !== 'mainnet' && o.ens !== 'sepolia') { console.error('--ens must be mainnet or sepolia'); process.exit(1); }
+const pay = !!o.pay;
+if (pay && o.ens === 'sepolia' && !o['pay-testnet-name']) {
+  console.error('Refusing to pay real stablecoins to a name resolved on Sepolia ENS (anyone can register one). Check who owns it, then add --pay-testnet-name.');
+  process.exit(1);
+}
 
 let privateKey;
 if (pay) {
@@ -27,7 +41,7 @@ if (pay) {
 
 let client, agent;
 if (/^[^/:]+\.eth$/i.test(url)) {
-  const network = flag('--ens') === 'sepolia' ? 'sepolia' : 'mainnet';
+  const network = o.ens ?? 'mainnet';
   ({ client, agent } = await connectByName(url, { network, rpcUrl: process.env.ENS_RPC_URL, clientInfo: { name: 'botpay-buyer-example', version: '0.1.0' } }));
   console.log(`${agent.name} (ENS on ${network}) -> ${agent.mcp}`);
 } else {
@@ -35,7 +49,7 @@ if (/^[^/:]+\.eth$/i.test(url)) {
   await client.connect(new StreamableHTTPClientTransport(new URL(url)));
 }
 const out = await payAndCall(client, tool, JSON.parse(json), {
-  pay, privateKey, agent, prefer: flag('--prefer')?.split(','), maxUsd: Number(flag('--max') || 0.1),
+  pay, privateKey, prefer: o.prefer?.split(','), maxUsd: Number(o.max || 0.1),
 });
 if (!out.paid && out.quote) {
   console.log(`dry run: ${tool} costs $${Number(out.quote.amount) / 1e6} on ${out.quote.rail} to ${out.quote.payTo}. Re-run with --pay.`);

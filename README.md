@@ -180,6 +180,9 @@ const { client } = await connectByName('botpay-demo.eth', { network: 'sepolia' }
 const { result } = await payAndCall(client, 'translate_es', { text: 'hello' }, { privateKey, pay: true, maxUsd: 0.05 });
 ```
 
+The records are read once, when you connect: connect again to pick up a changed payee. Reads trust the RPC you
+resolve through, so for real money use an RPC you control (`rpcUrl`).
+
 Names resolve on Ethereum mainnet ENS by default. `network: 'sepolia'` is for testing only: anyone can register a
 Sepolia name for free, so never pay real money to a name you only resolved on Sepolia without checking who owns it.
 Pass `{ client }` (a viem public client) or `{ rpcUrl }` to choose the RPC. If you build the MCP transport yourself,
@@ -200,10 +203,11 @@ resolver the name's owner controls: a PermissionedResolver `0x28FC…f042`. Read
 Resolver, so any ENS-aware client sees the same records.
 
 Register your own name on Sepolia and set the records (dry run unless `--send`; it checks ownership and prints the
-plan first; the key file stays outside the repo; build the package first):
+plan first; the key file stays outside the repo; build the package first). Re-running on a name you own reuses its
+resolver, so the same command updates the records:
 
 ```bash
-OWNER_KEY_FILE=/path/outside/repo/wallet.json node scripts/ens-register.mjs my-agent   --endpoint https://my-site.example/mcp --payee 0xYourWallet --rails celo:USDC,base:USDC --send
+OWNER_KEY_FILE=/path/outside/repo/wallet.json node scripts/ens-register.mjs my-agent --endpoint https://my-site.example/mcp --payee 0xYourWallet --rails celo:USDC,base:USDC --send
 ```
 
 ## Chains and tokens

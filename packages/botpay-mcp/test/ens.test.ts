@@ -5,7 +5,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { z } from 'zod';
-import { ContractFunctionRevertedError, decodeFunctionData, encodeErrorResult, encodeFunctionResult, namehash, parseAbi } from 'viem';
+import { ContractFunctionExecutionError, ContractFunctionRevertedError, decodeFunctionData, encodeErrorResult, encodeFunctionResult, namehash, parseAbi } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { BotPay } from '../src/index.js';
 import { bindAgent, payAndCall } from '../src/buyer.js';
@@ -23,24 +23,31 @@ const resolverAbi = parseAbi([
   'function addr(bytes32 node, uint256 coinType) view returns (bytes)',
 ]);
 
-const urAbi = parseAbi(['function resolve(bytes name, bytes data) view returns (bytes, address)', 'error ResolverNotFound(bytes name)']);
-/** What viem throws when the Universal Resolver reverts with ResolverNotFound. */
-const notFound = (dns: `0x${string}`) => new ContractFunctionRevertedError({
-  abi: urAbi, functionName: 'resolve', data: encodeErrorResult({ abi: urAbi, errorName: 'ResolverNotFound', args: [dns] }),
-});
+const urAbi = parseAbi([
+  'function resolve(bytes name, bytes data) view returns (bytes, address)',
+  'error ResolverNotFound(bytes name)', 'error UnsupportedResolverProfile(bytes4 selector)', 'error ResolverError(bytes errorData)',
+]);
+/** What viem's readContract throws when the Universal Resolver reverts: the revert wrapped in an execution error. */
+const urRevert = (errorName: 'ResolverNotFound' | 'UnsupportedResolverProfile' | 'ResolverError', args: any[]) => new ContractFunctionExecutionError(
+  new ContractFunctionRevertedError({ abi: urAbi, functionName: 'resolve', data: encodeErrorResult({ abi: urAbi, errorName, args } as any) }),
+  { abi: urAbi, functionName: 'resolve', args: [], contractAddress: '0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe' },
+);
+const notFound = (dns: `0x${string}`) => urRevert('ResolverNotFound', [dns]);
 
 /**
  * A fake viem client whose Universal Resolver answers from `records` (unset records answer empty, like ENS; an
  * unknown name reverts ResolverNotFound). `fail` makes matching reads throw like a dropped or rate-limited RPC.
  */
-function fakeEns(name: string, records: { text?: Record<string, string>; data?: Record<string, `0x${string}`>; addr?: Record<string, string> }, fail?: (fn: string, key: string) => boolean) {
+function fakeEns(name: string, records: { text?: Record<string, string>; data?: Record<string, `0x${string}`>; addr?: Record<string, string> }, fail?: (fn: string, key: string) => boolean | Error) {
   const node = namehash(name);
   const readContract = vi.fn(async ({ functionName, args }: any) => {
     if (functionName !== 'resolve') throw new Error('unexpected call');
     const [dns, calldata] = args;
     if (dns !== dnsEncode(name)) throw notFound(dns);
     const { functionName: fn, args: a } = decodeFunctionData({ abi: resolverAbi, data: calldata });
-    if (fail?.(fn, String(a![1]))) throw new Error('HTTP request failed. Status: 429');
+    const f = fail?.(fn, String(a![1]));
+    if (f instanceof Error) throw f;
+    if (f) throw new Error('HTTP request failed. Status: 429');
     if (a![0] !== node) throw new Error('wrong node');
     let result: any;
     if (fn === 'text') result = records.text?.[a![1] as string] ?? '';
@@ -115,6 +122,27 @@ describe('resolveAgent fails closed', () => {
     await expect(resolveAgent('seller.eth', { client: fakeEns('seller.eth', goodRecords, (fn, key) => fn === 'data' && key === 'payment-preference') })).rejects.toThrow(/ENS lookup/);
     const baseCt = String(coinTypeForChain(8453));
     await expect(resolveAgent('seller.eth', { client: fakeEns('seller.eth', goodRecords, (fn, key) => fn === 'addr' && key === baseCt) })).rejects.toThrow(/ENS lookup/);
+  });
+  it('a resolver without data() support means no preference; a resolver error fails the lookup', async () => {
+    const noData = fakeEns('seller.eth', goodRecords, (fn) => fn === 'data' && urRevert('UnsupportedResolverProfile', ['0x2a01b7c6']));
+    const a = await resolveAgent('seller.eth', { client: noData });
+    expect(a.hasPaymentPreference).toBe(false);
+    expect(a.mcp).toBe('https://seller.example/mcp');
+    const broken = fakeEns('seller.eth', goodRecords, (fn) => fn === 'data' && urRevert('ResolverError', ['0x']));
+    await expect(resolveAgent('seller.eth', { client: broken })).rejects.toThrow(/ENS lookup/);
+    const brokenDesc = fakeEns('seller.eth', goodRecords, (fn, key) => fn === 'text' && key === 'description' && urRevert('ResolverError', ['0x']));
+    expect((await resolveAgent('seller.eth', { client: brokenDesc })).description).toBeNull();
+  });
+  it('recognises the revert from another viem copy (matched by error name)', async () => {
+    const foreign = Object.assign(new Error('reverted'), { name: 'ContractFunctionExecutionError', cause: { name: 'ContractFunctionRevertedError', data: { errorName: 'ResolverNotFound' } } });
+    const client = { readContract: vi.fn(async () => { throw foreign; }) } as any;
+    expect((await resolveAgent('seller.eth', { client })).mcp).toBeNull();
+  });
+  it('a chain id too large for a coin type is skipped, not fatal', async () => {
+    const big = encodePaymentPreference([{ chainId: 11297108109, token: CELO_USDC }, { chainId: 42220, token: CELO_USDC }]);
+    const a = await resolveAgent('seller.eth', { client: fakeEns('seller.eth', { ...goodRecords, data: { 'payment-preference': big } }) });
+    expect(a.payeeFor(11297108109)).toBeNull();
+    expect(a.payeeFor(42220)).toBe(SELLER);
   });
   it('a malformed chain record does not fall back to the default address', async () => {
     const a = await resolveAgent('seller.eth', { client: fakeEns('seller.eth', { addr: { [String(coinTypeForChain(8453))]: '0x' + '22'.repeat(32), [String(DEFAULT_EVM_COIN_TYPE)]: OTHER } }) });
@@ -191,9 +219,12 @@ describe('client bound by connectByName', () => {
     const bound = quotingClient([opt('eip155:42220', CELO_USDC, OTHER, 'USDC', '2')]);
     bindAgent(bound, agent);
     await expect(payAndCall(bound, 't', {})).rejects.toMatchObject({ code: 'payee_mismatch' });
-    const other = await resolveAgent('seller.eth', { client: fakeEns('seller.eth', goodRecords) });
+    const other = await resolveAgent('other.eth', { client: fakeEns('other.eth', goodRecords) });
     await expect(payAndCall(bound, 't', {}, { agent: other })).rejects.toThrow(/connected to/);
     expect(() => bindAgent(bound, other)).toThrow(/already bound/);
+    // A proxy or prototype copy of a bound client is still checked.
+    await expect(payAndCall(new Proxy(bound, {}), 't', {})).rejects.toMatchObject({ code: 'payee_mismatch' });
+    await expect(payAndCall(Object.create(bound), 't', {})).rejects.toMatchObject({ code: 'payee_mismatch' });
   });
   it('the chain-specific address wins over the default, and payTo case does not matter', async () => {
     const a = await resolveAgent('seller.eth', { client: fakeEns('seller.eth', { addr: { [String(coinTypeForChain(42220))]: SELLER, [String(DEFAULT_EVM_COIN_TYPE)]: OTHER } }) });

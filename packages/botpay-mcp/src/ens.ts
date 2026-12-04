@@ -10,7 +10,7 @@
 //
 // Reads go through the ENS Universal Resolver (ENSIP-10), so they work for ENSv2 names and any resolver.
 import {
-  BaseError, ContractFunctionRevertedError, createPublicClient, decodeFunctionResult, encodeFunctionData, getAddress, http,
+  createPublicClient, decodeFunctionResult, encodeFunctionData, getAddress, http,
   isAddress, namehash, parseAbi, stringToBytes, toHex, type PublicClient,
 } from 'viem';
 import { normalize } from 'viem/ens';
@@ -32,7 +32,9 @@ const universalAbi = parseAbi([
   'error ResolverError(bytes errorData)',
 ]);
 /** Universal Resolver reverts that mean "this name has no such record". Anything else (RPC down, rate limit,
- * a resolver that errors) fails the whole lookup: a missing read must never relax a payment check. */
+ * a resolver that errors) fails the whole lookup: a missing read must never relax a payment check.
+ * UnsupportedResolverProfile on `data()` means "no token restriction": the payee is still enforced, and only the
+ * four built-in USDC/USDT rails can be paid at all. */
 const NO_RECORD_ERRORS = new Set(['ResolverNotFound', 'ResolverNotContract', 'UnsupportedResolverProfile']);
 
 /** ENSIP-11 coin type for an EVM chain id (Ethereum mainnet is 60). */
@@ -142,7 +144,7 @@ export async function resolveAgent(ensName: string, opts: ResolveOptions = {}): 
   const node = namehash(name);
   const dns = dnsEncode(name);
 
-  async function call<F extends 'text' | 'data' | 'addr'>(functionName: F, args: readonly unknown[]): Promise<any> {
+  async function call<F extends 'text' | 'data' | 'addr'>(functionName: F, args: readonly unknown[], displayOnly = false): Promise<any> {
     try {
       const [raw] = await rpc.readContract({
         address: ur, abi: universalAbi, functionName: 'resolve',
@@ -150,21 +152,28 @@ export async function resolveAgent(ensName: string, opts: ResolveOptions = {}): 
       }) as readonly [`0x${string}`, `0x${string}`];
       return decodeFunctionResult({ abi: resolverAbi, functionName, data: raw } as any);
     } catch (e) {
-      const reverted = e instanceof BaseError ? e.walk((x) => x instanceof ContractFunctionRevertedError) : null;
-      const errorName = (reverted as ContractFunctionRevertedError | null)?.data?.errorName;
+      // Match by name, not instanceof: a client from another viem copy throws that copy's error classes.
+      let errorName: string | undefined;
+      for (let x: any = e, i = 0; x && i < 10; x = x.cause, i++) {
+        if (x?.name === 'ContractFunctionRevertedError') { errorName = x.data?.errorName; break; }
+      }
       if (errorName && NO_RECORD_ERRORS.has(errorName)) return null;
+      // A resolver that reverts on a display-only record (web link, context, description) doesn't loosen any check.
+      if (displayOnly && errorName === 'ResolverError') return null;
       throw new Error(`ENS lookup for ${name} failed (${functionName}): ${(e as Error)?.message?.split('\n')[0] ?? e}`);
     }
   }
 
   const [mcp, web, context, description, pref] = await Promise.all([
-    call('text', [node, ENS_KEYS.mcp]), call('text', [node, ENS_KEYS.web]), call('text', [node, ENS_KEYS.context]),
-    call('text', [node, 'description']), call('data', [node, ENS_KEYS.payment]),
+    call('text', [node, ENS_KEYS.mcp]), call('text', [node, ENS_KEYS.web], true), call('text', [node, ENS_KEYS.context], true),
+    call('text', [node, 'description'], true), call('data', [node, ENS_KEYS.payment]),
   ]);
   const hasPaymentPreference = typeof pref === 'string' && pref !== '0x';
   const paymentPreference = hasPaymentPreference ? parsePaymentPreference(pref) : [];
 
-  const chains = [...new Set([...(opts.chains ?? []), ...paymentPreference.map((p) => p.chainId), ...BOTHIRE_CHAINS])];
+  // ENSIP-11 coin types only exist for chain ids below 2^31; larger ones simply get no payee (payeeFor -> null).
+  const chains = [...new Set([...(opts.chains ?? []), ...paymentPreference.map((p) => p.chainId), ...BOTHIRE_CHAINS])]
+    .filter((c) => Number.isInteger(c) && c > 0 && c < 0x80000000);
   const coinTypes = [...chains.map(coinTypeForChain), DEFAULT_EVM_COIN_TYPE];
   const addrs = await Promise.all(coinTypes.map((ct) => call('addr', [node, ct])));
   // Per coin type: an address, 'unset' (empty record: ENSIP-19 falls back to the default), or 'invalid'.

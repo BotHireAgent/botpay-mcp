@@ -69,6 +69,7 @@ const duration = BigInt(years) * 31536000n;
 const payee = getAddress(o.payee);
 const description = o.description || 'A paid MCP agent. Call its tools and pay per call in stablecoins (BotPay for MCP).';
 const rails = [...new Set((o.rails || 'celo:USDC,celo:USDT,base:USDC').split(',').map((r) => r.trim()).filter(Boolean))];
+if (!rails.length) throw new Error('--rails must list at least one rail');
 const railInfo = rails.map((r) => {
   const k = KNOWN_RAILS.find((x) => x.rail === r);
   if (!k) throw new Error(`unknown rail ${r} (use ${KNOWN_RAILS.map((x) => x.rail).join(', ')})`);
@@ -169,12 +170,24 @@ async function main() {
     const [base, premium] = await pc.readContract({ address: ETH_REGISTRAR, abi: registrarAbi, functionName: 'getRegisterPrice', args: [label, duration, MOCK_USDC] });
     console.log(`${name} is available: ${years} year(s) cost ${base + premium} test-token units (minted if needed)`);
   }
-  if (o.resolver) {
-    const ok = await pc.readContract({ address: getAddress(o.resolver), abi: resolverAbi, functionName: 'hasRootRoles', args: [ROLES, account.address] });
-    if (!ok) throw new Error(`${account.address} cannot set records on ${o.resolver}`);
+  const canSet = async (addr) => {
+    try { return await pc.readContract({ address: addr, abi: resolverAbi, functionName: 'hasRootRoles', args: [ROLES, account.address] }); } catch { return false; }
+  };
+  let resolver = o.resolver && getAddress(o.resolver);
+  let current = null;
+  if (resolver && !(await canSet(resolver))) throw new Error(`${account.address} cannot set records on ${resolver}`);
+  if (!available) {
+    current = getAddress(await pc.readContract({ address: ETH_REGISTRY, abi: registryAbi, functionName: 'getResolver', args: [label] }));
+    // Re-running on your own name reuses its resolver when you can write to it (no new deploy, no lost records).
+    if (!resolver && BigInt(current) !== 0n && (await canSet(current))) resolver = current;
+    if (resolver && resolver !== current) {
+      try {
+        await pc.simulateContract({ account: account.address, address: ETH_REGISTRY, abi: registryAbi, functionName: 'setResolver', args: [state.tokenId, resolver] });
+      } catch (e) { throw new Error(`${account.address} cannot change the resolver of ${name}: ${e.shortMessage || e.message}`); }
+    }
   }
   const plan = [
-    o.resolver ? `use resolver ${getAddress(o.resolver)}` : 'deploy a PermissionedResolver for the owner',
+    resolver ? `use resolver ${resolver}${resolver === current ? ' (already set on the name)' : ''}` : 'deploy a PermissionedResolver for the owner',
     available ? 'commit, wait, register' : 'point the name at the resolver (if it is not already)',
     `set ${records.length} records and ${coinTypes.length} addresses in one transaction`,
     'read everything back through the Universal Resolver',
@@ -182,7 +195,6 @@ async function main() {
   console.log('plan:\n' + plan.map((p, i) => `  ${i + 1}. ${p}`).join('\n'));
   if (!send) { console.log('dry run: nothing sent. Add --send.'); return; }
 
-  let resolver = o.resolver && getAddress(o.resolver);
   if (!resolver) {
     const init = encodeFunctionData({ abi: resolverAbi, functionName: 'initialize', args: [[{ account: account.address, roleBitmap: RESOLVER_ROLES }], []] });
     const r = await waitTx('deploy resolver', await wc.writeContract({ address: VERIFIABLE_FACTORY, abi: factoryAbi, functionName: 'deployProxy', args: [PERMISSIONED_RESOLVER_IMPL, BigInt(toHex(randomBytes(16))), init] }));
@@ -193,8 +205,7 @@ async function main() {
   }
 
   if (!available) {
-    const current = await pc.readContract({ address: ETH_REGISTRY, abi: registryAbi, functionName: 'getResolver', args: [label] });
-    if (getAddress(current) !== resolver) await waitTx('set resolver', await wc.writeContract({ address: ETH_REGISTRY, abi: registryAbi, functionName: 'setResolver', args: [state.tokenId, resolver] }));
+    if (current !== resolver) await waitTx('set resolver', await wc.writeContract({ address: ETH_REGISTRY, abi: registryAbi, functionName: 'setResolver', args: [state.tokenId, resolver] }));
   } else {
     const [base, premium] = await pc.readContract({ address: ETH_REGISTRAR, abi: registrarAbi, functionName: 'getRegisterPrice', args: [label, duration, MOCK_USDC] });
     const price = base + premium;
@@ -220,7 +231,7 @@ async function main() {
     const deadline = Date.now() + (Number(minAge) + 600) * 1000;
     for (;;) {
       const now = (await pc.getBlock()).timestamp;
-      if (now > committedAt + maxAge) throw new Error('the commitment expired; run again without --secret');
+      if (now >= committedAt + maxAge) throw new Error('the commitment expired; run again without --secret');
       if (now > committedAt + minAge + 12n) break;
       if (Date.now() > deadline) throw new Error('timed out waiting for the commitment to mature (RPC stuck?)');
       await new Promise((r) => setTimeout(r, 6000));
@@ -232,13 +243,20 @@ async function main() {
 
   // Read back the way a buyer will: through the Universal Resolver, with the SDK's own parser. Wait until the RPC
   // has the block with our records.
-  while ((await pc.getBlockNumber()) < r.blockNumber) await new Promise((res) => setTimeout(res, 3000));
-  const agent = await resolveAgent(name, { client: pc, chains: [1, ...chains] });
-  const problems = [];
-  if (agent.mcp !== o.endpoint) problems.push(`agent-endpoint[mcp] reads ${agent.mcp}`);
-  if (JSON.stringify(agent.paymentPreference.map((p) => [p.chainId, p.token.toLowerCase()])) !== JSON.stringify(railInfo.map((x) => [x.chainId, x.token.toLowerCase()]))) problems.push('payment-preference reads back different');
-  for (const c of [1, ...chains]) if (agent.payeeFor(c) !== payee) problems.push(`payee on chain ${c} reads ${agent.payeeFor(c)}`);
-  if (problems.length) throw new Error('records did not read back:\n  ' + problems.join('\n  '));
+  // Load-balanced RPCs can answer from a node a block behind: retry a few times before calling it a failure.
+  let problems = [];
+  let agent;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (attempt) await new Promise((res) => setTimeout(res, 5000));
+    if ((await pc.getBlockNumber()) < r.blockNumber) { problems = ['the RPC has not reached the records block yet']; continue; }
+    try { agent = await resolveAgent(name, { client: pc, chains: [1, ...chains] }); } catch (e) { problems = [e.message]; continue; }
+    problems = [];
+    if (agent.mcp !== o.endpoint) problems.push(`agent-endpoint[mcp] reads ${agent.mcp}`);
+    if (JSON.stringify(agent.paymentPreference.map((p) => [p.chainId, p.token.toLowerCase()])) !== JSON.stringify(railInfo.map((x) => [x.chainId, x.token.toLowerCase()]))) problems.push('payment-preference reads back different');
+    for (const c of [1, ...chains]) if (agent.payeeFor(c) !== payee) problems.push(`payee on chain ${c} reads ${agent.payeeFor(c)}`);
+    if (!problems.length) break;
+  }
+  if (problems.length) throw new Error(`records did not read back (re-run with --resolver ${resolver} to retry without a new deploy):\n  ` + problems.join('\n  '));
   console.log(`${name} resolves: endpoint ${agent.mcp}, pays ${payee}, accepts ${rails.join(', ')}`);
 }
 
