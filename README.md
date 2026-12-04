@@ -158,6 +158,45 @@ It signs only for the four rails below (fixed token addresses and signing domain
 signing, it retries with the same payment, and a thrown `BotPayError` carries it (`err.payment`) so you can retry
 with `{ payment: err.payment }` instead of paying twice.
 
+## Find and pay an agent by its ENS name
+
+An agent's ENS name is its identity: where to reach it and which wallet it is paid to. BotPay uses three ENS records:
+
+| Record | Standard | What it holds |
+|---|---|---|
+| `agent-endpoint[mcp]` (and `agent-context`) | ENSIP-26 | The agent's MCP server URL, and a short description agents can read |
+| `payment-preference` | ENSIP-31 | The stablecoins it takes, as ERC-7930 addresses, most preferred first |
+| `addr` for each chain | ENSIP-9 / ENSIP-11 | The wallet it is paid to on that chain |
+
+A buyer connects by name and pays only an option whose `payTo` is the address the name publishes for that chain,
+in a token the name lists. A server that has been swapped or misconfigured can't redirect the payment: the helper
+refuses to sign (`BotPayError` with code `payee_mismatch`).
+
+```ts
+import { connectByName, payAndCall } from 'botpay-mcp/buyer';
+const { client, agent } = await connectByName('botpay-demo.eth');
+const { result } = await payAndCall(client, 'translate_es', { text: 'hello' }, { agent, privateKey, pay: true, maxUsd: 0.05 });
+```
+
+A seller checks that its name and its server agree (same endpoint; every payment option pays the published address):
+
+```ts
+const { ok, problems } = await botpay.verifyEns('botpay-demo.eth');
+```
+
+**Live on Sepolia (ENSv2):** [`botpay-demo.eth`](https://sepolia.app.ens.domains/botpay-demo.eth) points at the live
+demo server above. Its records name the MCP endpoint, prefer USDC then USDT on Celo and then USDC on Base, and publish
+the seller wallet `0x59b5…A14f` for Celo, Base and Ethereum. The records are kept in a resolver the name's owner
+controls: a PermissionedResolver `0x28FC…f042`. Reads go through the ENS Universal Resolver, so any
+ENS-aware client sees the same records. Resolution defaults to Sepolia; pass `{ client }` (a viem public client) or
+`{ rpcUrl }` for another network.
+
+Register your own name and set the records (dry run unless `--send`; the key file stays outside the repo):
+
+```bash
+OWNER_KEY_FILE=/path/outside/repo/wallet.json node scripts/ens-register.mjs my-agent   --endpoint https://my-site.example/mcp --payee 0xYourWallet --rails celo:USDC,base:USDC --send
+```
+
 ## Chains and tokens
 
 | Rail | Token | Signature |
@@ -175,6 +214,7 @@ Prices are in USD, paid in USDC or USDT. Limits default to 0.01 to 10 USD per pa
 packages/botpay-mcp      the npm package (seller wrapper, BotHire client, buyer helper, `init` CLI, local mock, tests)
 examples/paid-translator an MCP server with one paid and one free tool
 examples/buyer           a script that calls a paid tool like an agent (dry run unless --pay)
+scripts/ens-register.mjs register an agent's ENS name on Sepolia and publish its endpoint, payment preference and payee
 ```
 
 ```bash
@@ -198,6 +238,8 @@ on in BotHire production on 2026-12-04 at about 01:00 UTC, so the endpoints abov
 
 - The `botpay-mcp` package: the MCP wrapper, the x402 MCP wire format, settle retry and replay handling, the
   BotHire client, the buyer helper, the `init` CLI and the local mock BotHire.
+- ENS identity: resolving an agent by name (ENSIP-26 endpoint, ENSIP-31 payment preference, per-chain payee),
+  payee binding in the buyer helper, `verifyEns` for sellers, and the Sepolia registration script and name.
 - The tests (including the interop test with the official x402 MCP client), both examples and these docs.
 
 See [PREEXISTING.md](PREEXISTING.md) and the commit history.
